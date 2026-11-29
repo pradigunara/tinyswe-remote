@@ -55,7 +55,7 @@ Pin a tag when you want a stable build. A bare URL tracks the default branch and
 next install:
 
 ```sh
-uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.0'
+uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.1'
 ```
 
 SSH works the same way, for a private fork or an SSH-only setup:
@@ -67,7 +67,7 @@ uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git'
 To upgrade later, reinstall with `--force`, because `uv` keeps the existing tool version otherwise:
 
 ```sh
-uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.0'
+uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.1'
 ```
 
 From a local checkout, which is what you want while developing:
@@ -307,7 +307,7 @@ All of the following ran on loopback with a real gateway process and a real back
   call with `380ms done`, the four nested tools, `readFile live.txt ×2` collapsed, and `exit 0`.
 - The `--plain` renderer, the non-TTY fallback, and `--plain` forcing were each checked directly.
 - A gateway left behind by a killed `launch` exited on its own within a second, freeing the port.
-- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.5.0`, resolved
+- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.5.1`, resolved
   by `bunx` from GitHub rather than a local checkout.
 
 Not exercised: a real Gemini web connection. That needs your hostname, a live tunnel, and the Gemini
@@ -330,3 +330,5 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   for the activity log the view reads. It also fixes two launch bugs found while testing: a port in
   `TIME_WAIT` no longer blocks a relaunch, and a gateway orphaned by a killed `launch` now exits on
   its own instead of holding the port.
+- `v0.2.1` pins the backend to `#v0.5.1`, which separates narrated steps with a trailing ellipsis
+  instead of a bullet marker that ended up mid-sentence. Pin `v0.2.1` or later.
