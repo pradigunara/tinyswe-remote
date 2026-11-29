@@ -334,7 +334,7 @@ def _build_parser():
         description="Configure and run the local tinyswe-mcp OAuth gateway.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("setup", help="securely collect gateway and allowlist configuration")
+    commands.add_parser("setup", help="generate the OAuth client credentials and write the configuration")
     commands.add_parser(
         "check", help="validate configuration and local prerequisites without launching a tunnel"
     )
