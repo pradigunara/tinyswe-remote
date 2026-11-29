@@ -43,18 +43,41 @@ def _working_directory() -> Path:
     return _source_checkout_root() or Path.cwd()
 
 
-def _redirect_uri_patterns() -> tuple[str, ...]:
+def _redirect_uri_patterns(current: tuple[str, ...] = ()) -> tuple[str, ...]:
     print("Restrict which redirect URI the client may use? Leave blank to accept any.")
     print("Gemini's callback is only learnable from a real connection, so blank is the")
     print("normal choice for a first run. A trailing '*' matches a prefix.")
-    raw = input("Allowed redirect URI patterns, comma-separated []: ").strip()
+    default = ",".join(current)
+    raw = _ask("Allowed redirect URI patterns, comma-separated", default).strip()
     if not raw:
         return ()
     return tuple(
         validate_redirect_uri_pattern(part) for part in raw.split(",") if part.strip()
     )
 
-def setup() -> int:
+def _existing_configuration(state_home: Path) -> GatewayConfig | None:
+    """The current configuration, or None when there is nothing usable to keep.
+
+    Re-running `setup` used to generate a fresh client secret every time, which
+    silently invalidated every client already configured against the gateway: the
+    remote side keeps the old secret and every token request then fails. A
+    missing or unreadable file is treated as "nothing to keep" rather than an
+    error, because setup is the command that fixes a broken configuration.
+    """
+    try:
+        return read_configuration(state_home)
+    except (ConfigurationError, OSError):
+        return None
+
+
+def _ask(prompt: str, default: str | None = None) -> str:
+    """Read a line, using `default` when the answer is empty."""
+    suffix = f" [{default}]" if default else ""
+    answer = input(f"{prompt}{suffix}: ").strip()
+    return answer or (default or "")
+
+
+def setup(rotate_secret: bool = False) -> int:
     state_home = default_state_home()
     print("This gateway is its own OAuth authorization server. No GitHub account, no")
     print("upstream identity provider, and no browser sign-in page are involved.")
@@ -64,25 +87,40 @@ def setup() -> int:
     print("run it from, or TINYSWE_MCP_ROOT when that is set.")
     print()
 
-    hostname = validate_hostname(input("Public hostname, e.g. mcp.example.com: "))
+    # An existing configuration is the default for every prompt, and its secret is
+    # reused. Generating a new secret on every run silently broke a client that was
+    # already configured: it keeps the old secret and every token request fails.
+    existing = _existing_configuration(state_home)
+
+    hostname = validate_hostname(
+        _ask("Public hostname, e.g. mcp.example.com",
+             existing.public_hostname if existing else None)
+    )
     print()
     print("Dynamic client registration is disabled, so Gemini asks for these values")
     print("under Advanced features on its custom-app screen.")
     print()
 
-    client_id = (
-        input(f"OAuth client ID [{DEFAULT_CLIENT_ID}]: ").strip() or DEFAULT_CLIENT_ID
+    client_id = _ask(
+        "OAuth client ID",
+        existing.client_id if existing else DEFAULT_CLIENT_ID,
     )
-    allowed_redirect_uris = _redirect_uri_patterns()
-    client_secret = generate_client_secret()
+    if not client_id:
+        raise ConfigurationError("OAuth client ID must not be blank.")
+
+    allowed_redirect_uris = _redirect_uri_patterns(
+        existing.allowed_redirect_uris if existing else ()
+    )
+
+    if existing is not None and not rotate_secret:
+        client_secret = existing.client_secret
+        kept_secret = True
+    else:
+        client_secret = generate_client_secret()
+        kept_secret = False
 
     state_home = secure_private_directory(state_home)
     config_path = state_home / CONFIG_NAME
-    if config_path.exists() or config_path.is_symlink():
-        answer = input(f"Replace existing configuration at {config_path}? [y/N] ").strip().lower()
-        if answer not in {"y", "yes"}:
-            print("Setup cancelled; existing configuration was left unchanged.")
-            return 0
 
     config = GatewayConfig(
         public_hostname=hostname,
@@ -93,15 +131,37 @@ def setup() -> int:
     write_configuration(state_home, config)
     print()
     print(f"Secure configuration saved at {config_path} (mode 0600).")
+    if kept_secret:
+        print("The existing client secret was kept, so a client already configured")
+        print("against this gateway keeps working. Use --rotate-secret to replace it.")
     print()
-    print("Paste these into the Gemini custom-app screen:")
+    print("Values for the Gemini custom-app screen:")
     print(f"  MCP server URL:  {config.mcp_url}")
     print(f"  Client ID:       {config.client_id}")
     print(f"  Client secret:   {config.client_secret}")
     print()
-    print("The secret is shown once here and stored in the configuration file. It is")
-    print("the only credential protecting the tools; treat it like a password.")
+    print("Run `tinyswe-remote credentials` to print these again at any time.")
     print("Next run: tinyswe-remote check")
+    return 0
+
+
+def credentials() -> int:
+    """Print the values a client needs, including the secret.
+
+    `setup` shows the secret once, which is not enough: a client configured weeks
+    ago needs the same secret again after a reinstall or a re-configuration, and
+    the alternative is rotating it and breaking every existing client. The output
+    goes to stdout so it can be copied, and this command reads only local state.
+    """
+    state_home = default_state_home()
+    config = read_configuration(state_home)
+    print(f"MCP server URL:  {config.mcp_url}")
+    print(f"Client ID:       {config.client_id}")
+    print(f"Client secret:   {config.client_secret}")
+    if config.allowed_redirect_uris:
+        print("Allowed redirect URIs: " + ", ".join(config.allowed_redirect_uris))
+    else:
+        print("Allowed redirect URIs: any")
     return 0
 
 
@@ -146,6 +206,7 @@ def check() -> int:
     print(f"Workspace root: {root} (from {source})")
     print(f"OAuth client ID: {config.client_id}")
     print(f"Client secret: stored in {state_home / CONFIG_NAME} (mode 0600)")
+    print("  print it with: tinyswe-remote credentials")
     if config.allowed_redirect_uris:
         print("Allowed redirect URIs: " + ", ".join(config.allowed_redirect_uris))
     else:
@@ -365,9 +426,20 @@ def _build_parser():
         description="Configure and run the local tinyswe-mcp OAuth gateway.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("setup", help="generate the OAuth client credentials and write the configuration")
+    setup_parser = commands.add_parser(
+        "setup", help="generate the OAuth client credentials and write the configuration"
+    )
+    setup_parser.add_argument(
+        "--rotate-secret",
+        action="store_true",
+        help="replace the client secret; any configured client must be updated",
+    )
     commands.add_parser(
         "check", help="validate configuration and local prerequisites without launching a tunnel"
+    )
+    commands.add_parser(
+        "credentials",
+        help="print the MCP URL, client ID, and client secret a client needs",
     )
     launch_parser = commands.add_parser(
         "launch", help="run the authenticated gateway and invoke ctun"
@@ -385,9 +457,11 @@ def main() -> int:
     args = _build_parser().parse_args()
     try:
         if args.command == "setup":
-            return setup()
+            return setup(rotate_secret=args.rotate_secret)
         if args.command == "check":
             return check()
+        if args.command == "credentials":
+            return credentials()
         if args.command == "launch":
             return launch(args.port, plain=args.plain)
         raise AssertionError("unreachable command")

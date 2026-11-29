@@ -55,7 +55,7 @@ Pin a tag when you want a stable build. A bare URL tracks the default branch and
 next install:
 
 ```sh
-uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.1'
+uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.2'
 ```
 
 SSH works the same way, for a private fork or an SSH-only setup:
@@ -67,7 +67,7 @@ uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git'
 To upgrade later, reinstall with `--force`, because `uv` keeps the existing tool version otherwise:
 
 ```sh
-uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.1'
+uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.2'
 ```
 
 From a local checkout, which is what you want while developing:
@@ -97,7 +97,21 @@ It prints the three values to paste into Gemini, and writes them to
 mode `0600`. Override the location with `TINYSWE_REMOTE_HOME`. Setup refuses a state directory inside
 this project or inside any Git worktree.
 
-The secret is shown once, at setup. It is not printed again: `check` names the file that holds it.
+**Re-running `setup` keeps the existing client secret.** Every prompt defaults to the current value,
+so pressing Enter through it changes nothing. That matters because the remote side stores the secret
+you pasted once, and a new secret silently breaks it: the client keeps sending the old one and every
+token request fails. Use `setup --rotate-secret` when you actually want a new secret, and expect to
+update every configured client afterwards.
+
+### Printing the credentials again
+
+```sh
+tinyswe-remote credentials
+```
+
+Prints the MCP URL, client ID, and current client secret. `setup` shows them once, which is not
+enough: after a reinstall, or when a client needs re-configuring, the alternative would be rotating
+the secret and breaking everything that already works. The output goes to stdout so it can be copied.
 
 `check` validates the configuration and the required commands. It does not open a tunnel and does not
 print the secret.
@@ -247,6 +261,49 @@ The pin is in the gateway rather than the backend on purpose: a proxy's job is t
 `initialize` handshake is supported by every server revision since `2024-11-05`. When the TypeScript
 SDK ships the modern era, the pin can be dropped, but nothing breaks if it is not.
 
+## When a client cannot connect
+
+Work through these in order. The first two account for most cases, and both are silent.
+
+**1. Is anything running?** `launch` must be up. Nothing listening means the tunnel has no origin:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' https://<hostname>/.well-known/oauth-protected-resource/mcp
+```
+
+`200` means the gateway is reachable. `502` or `1033` means Cloudflare found no tunnel connected, so
+`launch` is not running, or it is running for a different hostname.
+
+**2. Does the hostname in the client match the configuration?**
+
+```sh
+tinyswe-remote credentials
+```
+
+If the connector's URL points at an old hostname, it reaches a tunnel that no longer exists and the
+edge answers `1033`. The gateway can only serve the hostname in its configuration.
+
+**3. Is the client secret current?** The secret in the client must match the one `credentials` prints.
+A re-run of `setup` on an older version generated a new secret, and the client kept the old one. The
+symptom is `/token` answering `401 invalid_client` while discovery and `/authorize` still work, which
+looks like a broken connection rather than a wrong password.
+
+**4. Expect a re-authorization after every restart.** Access and refresh tokens live in memory, so
+restarting the gateway invalidates them by design. A client that had connected before will ask again.
+
+A useful check that separates the layers:
+
+```sh
+curl -s -o /dev/null -D - -X POST https://<hostname>/mcp \
+  -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -3
+```
+
+A `401` with a `www-authenticate` header naming the protected-resource metadata proves the tunnel, the
+gateway, and the OAuth metadata are all working, and the remaining problem is client-side credentials.
+
+One caveat when testing by hand: Cloudflare's bot protection answers `403 error code: 1010` to some
+non-browser user agents, including Python's `urllib`. Use `curl`, which is accepted.
+
 ## Security notes
 
 - **One client, one secret, no registration endpoint.** Nothing can self-register. The secret is
@@ -332,3 +389,8 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   its own instead of holding the port.
 - `v0.2.1` pins the backend to `#v0.5.1`, which separates narrated steps with a trailing ellipsis
   instead of a bullet marker that ended up mid-sentence. Pin `v0.2.1` or later.
+- `v0.2.2` stops `setup` from rotating the client secret on every run, and adds `credentials` to print
+  the current values. Previously a re-run of `setup` silently invalidated every configured client:
+  the remote side kept the old secret and `/token` answered `401`, which presents as "cannot connect".
+  Every prompt now defaults to the current value, and `--rotate-secret` is the explicit opt-in. Pin
+  `v0.2.2` or later.
