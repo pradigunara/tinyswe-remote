@@ -29,6 +29,7 @@ from .config import (
     validate_redirect_uri_pattern,
     write_configuration,
 )
+from .tui import ActivityFeed, build_view
 
 
 def _source_checkout_root() -> Path | None:
@@ -165,6 +166,11 @@ def _valid_port(value: int) -> int:
 def _assert_port_available(port: int) -> None:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            # Without this, a port whose previous owner has just exited still
+            # reports "in use" while its connections sit in TIME_WAIT, so an
+            # immediate relaunch fails for no real reason. The server sets it
+            # too, so the probe matches what would actually happen.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((LOOPBACK_HOST, port))
     except OSError as exc:
         raise ConfigurationError(
@@ -240,7 +246,7 @@ def _stop_process_group(
         pass
 
 
-def launch(port: int) -> int:
+def launch(port: int, plain: bool = False) -> int:
     port = _valid_port(port)
     state_home = default_state_home()
     config = read_configuration(state_home)
@@ -254,6 +260,16 @@ def launch(port: int) -> int:
 
     _assert_port_available(port)
     readiness_id = secrets.token_urlsafe(24)
+
+    # One file carries both streams: the gateway appends an entry per MCP call,
+    # and the backend appends one per tool call inside a `code` call. Truncated
+    # per launch so the view never shows a previous session's work.
+    event_log = state_home / "activity.jsonl"
+    try:
+        event_log.write_text("", encoding="utf-8")
+        os.chmod(event_log, 0o600)
+    except OSError as exc:
+        raise ConfigurationError(f"Cannot prepare the activity log at {event_log}.") from exc
 
     env = os.environ.copy()
     env["FASTMCP_HOME"] = str(state_home / "fastmcp")
@@ -271,6 +287,13 @@ def launch(port: int) -> int:
         readiness_id,
         "--workspace-root",
         str(root),
+        "--event-log",
+        str(event_log),
+        # The gateway runs in its own session, so it cannot see a terminal
+        # interrupt. If this process dies outright, the watchdog is what stops
+        # it from orphaning a listener and blocking the next launch.
+        "--parent-pid",
+        str(os.getpid()),
     ]
     gateway_process: subprocess.Popen[bytes] | None = None
     tunnel_process: subprocess.Popen[bytes] | None = None
@@ -283,6 +306,11 @@ def launch(port: int) -> int:
 
     for signum in (signal.SIGINT, signal.SIGTERM):
         previous_handlers[signum] = signal.signal(signum, remember_signal)
+
+    feed = ActivityFeed(event_log)
+    view = build_view(
+        feed, config.public_hostname, port, str(root), plain=plain
+    )
 
     try:
         gateway_process = subprocess.Popen(
@@ -304,17 +332,25 @@ def launch(port: int) -> int:
             env=env,
             start_new_session=True,
         )
+        view.update(tunnel="up", gateway="up")
+        view.start()
         while True:
             if received_signal is not None:
                 return 128 + received_signal
             gateway_status = gateway_process.poll()
             if gateway_status is not None:
+                view.stop()
                 raise ConfigurationError(f"Gateway stopped unexpectedly (exit status {gateway_status}).")
             tunnel_status = tunnel_process.poll()
             if tunnel_status is not None:
+                view.update(tunnel=f"exited {tunnel_status}", gateway="up")
+                view.poll()
+                view.stop()
                 return tunnel_status
-            time.sleep(0.2)
+            view.poll()
+            time.sleep(0.25)
     finally:
+        view.stop()
         _stop_process_group(tunnel_process)
         _stop_process_group(gateway_process, terminate_group=False)
         for signum, handler in previous_handlers.items():
@@ -337,6 +373,11 @@ def _build_parser():
         "launch", help="run the authenticated gateway and invoke ctun"
     )
     launch_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    launch_parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="append activity lines instead of drawing the live view",
+    )
     return parser
 
 
@@ -348,7 +389,7 @@ def main() -> int:
         if args.command == "check":
             return check()
         if args.command == "launch":
-            return launch(args.port)
+            return launch(args.port, plain=args.plain)
         raise AssertionError("unreachable command")
     except (EOFError, KeyboardInterrupt):
         # Ctrl+D or Ctrl+C at a prompt is a cancel, not a crash.

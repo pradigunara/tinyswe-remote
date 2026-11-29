@@ -55,7 +55,7 @@ Pin a tag when you want a stable build. A bare URL tracks the default branch and
 next install:
 
 ```sh
-uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.3'
+uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.0'
 ```
 
 SSH works the same way, for a private fork or an SSH-only setup:
@@ -67,7 +67,7 @@ uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git'
 To upgrade later, reinstall with `--force`, because `uv` keeps the existing tool version otherwise:
 
 ```sh
-uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.3'
+uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.0'
 ```
 
 From a local checkout, which is what you want while developing:
@@ -135,6 +135,56 @@ is available with `--port N`; the public MCP URL does not change.
 
 Press Ctrl+C to stop both. The gateway's shutdown also closes the backend subprocess.
 
+### The live view
+
+In a terminal, `launch` draws a static screen: tunnel and gateway status in the header, and every tool
+call the agent makes below it.
+
+```text
+╭──────────────────────────────────────╮╭──────────────────────────────────────╮
+│ tunnel                               ││ gateway                              │
+│ up                                   ││ up                                   │
+│ tinyswe.detase.men                   ││ 127.0.0.1:8766                       │
+╰──────────────────────────────────────╯╰──────────────────────────────────────╯
+╭──────────────────────────── activity  7 event(s) ────────────────────────────╮
+│10:49:24  ✓  code                          380ms  done                        │
+│10:49:24  ✓    └ writeFile live.txt          1ms  +12 b                       │
+│10:49:24  ✓    └ readFile  live.txt ×2       1ms  18 ch                       │
+│10:49:24  ✓    └ glob      *.txt             1ms  1 paths                     │
+│10:49:24  ✓    └ run       echo tui-check   10ms  exit 0                      │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+A `code` call is **one** MCP request, so from outside it looks identical whether it read twelve files
+or returned a constant. The indented rows are the tools it used, reported by the backend through the
+activity log described in the `tinyswe-mcp` README. That is the whole reason the log exists.
+
+The display is tuned for density, since the screen is small and the information is repetitive:
+
+- **One line per call.** The `call` event opens the row and the `done` event fills in its duration and
+  outcome, so a call is never shown twice.
+- **Nested, not flat.** Tools used inside a call are indented under it with `└`, so a group of related
+  work reads as one unit.
+- **Repeated calls collapse.** Twelve reads of the same file become `readFile a.txt ×2`, because the
+  count is the fact and the repetition is noise.
+- **Short outcomes, not payloads.** `+12 b`, `18 ch`, `1 paths`, `exit 0`, `NOT_FOUND`. A JSON blob per
+  event would be exact and unreadable; this fits a column.
+- **Right-aligned durations**, so a slow step stands out without reading the numbers.
+- **Targets are capped at 46 characters**, so one long path cannot push the outcome off the line.
+
+`--plain` replaces the screen with appended lines, which is what you want for a log file. It is
+selected automatically when stdout is not a terminal, so `tinyswe-remote launch > log` works and no
+cursor control reaches the file.
+
+Nothing is lost by closing the screen: the same events are in
+`~/.local/share/tinyswe-remote/activity.jsonl`, truncated at each launch.
+
+### Stopping cleanly
+
+The gateway runs in its own session, so a terminal interrupt reaches only `launch`, which then stops
+the tunnel and the gateway in that order. If `launch` is killed outright, the gateway notices its
+parent is gone and exits within a second, so it cannot orphan a listener and block the next launch.
+
 ## 3. Configure Gemini web
 
 Gemini web asks for OAuth credentials only when the server does not support dynamic client
@@ -163,6 +213,22 @@ The gateway is the authorization server and the resource server in one process. 
 - `/token`, which requires the client secret;
 - `/mcp`, which requires a bearer token;
 - `/_tinyswe-remote-ready/<id>`, a per-process readiness probe used by `launch`.
+
+### Where the activity comes from
+
+Two writers share one file, `activity.jsonl` in the state directory:
+
+| Writer | Event | Meaning |
+| --- | --- | --- |
+| Gateway middleware | `call`, `done` | One outer MCP tool call, with its total duration |
+| Backend | `op` | One tool used inside a `code` call, with its own duration |
+
+The backend writes only when `TINYSWE_EVENT_LOG` is set, which `launch` does and a manual gateway run
+does not. Both writers append one JSON object per line, so the reader can follow the file with a byte
+offset and needs no protocol of its own.
+
+The gateway's own middleware uses FastMCP's `on_call_tool` hook. It is installed only when a viewer is
+attached, and it swallows its own write failures, because telemetry must never fail a tool call.
 
 ### Why dynamic registration is off
 
@@ -206,6 +272,9 @@ SDK ships the modern era, the pin can be dropped, but nothing breaks if it is no
   world-readable files.
 - **The backend gets `TINYSWE_MCP_TIMEOUT=600` and `TINYSWE_MCP_MAX_TIMEOUT=900` by default**, since a
   remote coding agent plausibly runs a build or a test suite. Existing values are respected.
+- **The activity log holds tool names, paths, and outcomes.** It is mode `0600` in the state
+  directory, and it records what the agent touched. It does not record file contents or command
+  output, only a short summary such as `25 hits`.
 - **`code` is not sandboxed.** See the warning at the top.
 
 ## Verification performed
@@ -233,7 +302,12 @@ All of the following ran on loopback with a real gateway process and a real back
   backend's `tools.root` matched it.
 - A configuration written by an earlier release, which still contains `workspace_root`, loads
   unchanged.
-- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.4.2`, resolved
+- The live view was exercised under a real pty: a launch was driven through OAuth, a `code` call was
+  made with `writeFile`, two `readFile`s, `glob`, and `run`, and the captured screen showed the outer
+  call with `380ms done`, the four nested tools, `readFile live.txt ×2` collapsed, and `exit 0`.
+- The `--plain` renderer, the non-TTY fallback, and `--plain` forcing were each checked directly.
+- A gateway left behind by a killed `launch` exited on its own within a second, freeing the port.
+- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.5.0`, resolved
   by `bunx` from GitHub rather than a local checkout.
 
 Not exercised: a real Gemini web connection. That needs your hostname, a live tunnel, and the Gemini
@@ -251,3 +325,8 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   ignored. This is a behaviour change: launch from the project you want to expose.
 - `v0.1.3` pins the backend to `#v0.4.2`, which puts a blank line between narrated steps so they no
   longer run together into one paragraph. Pin `v0.1.3` or later.
+- `v0.2.0` adds the live view: `launch` draws tunnel and gateway status with the agent's tool calls
+  below it, using `rich`, and `--plain` keeps the append-only output. It pins the backend to `#v0.5.0`
+  for the activity log the view reads. It also fixes two launch bugs found while testing: a port in
+  `TIME_WAIT` no longer blocks a relaunch, and a gateway orphaned by a killed `launch` now exits on
+  its own instead of holding the port.
