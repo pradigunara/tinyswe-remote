@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import http.client
+import os
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from .config import (
+    CONFIG_NAME,
+    DEFAULT_CLIENT_ID,
+    DEFAULT_PORT,
+    LOOPBACK_HOST,
+    ConfigurationError,
+    GatewayConfig,
+    backend_spec,
+    default_state_home,
+    ensure_state_outside_project,
+    generate_client_secret,
+    read_configuration,
+    secure_private_directory,
+    validate_hostname,
+    validate_redirect_uri_pattern,
+    write_configuration,
+)
+
+
+def _source_checkout_root() -> Path | None:
+    root = Path(__file__).resolve().parent.parent
+    if (root / "pyproject.toml").is_file() and (root / "tinyswe-remote").is_file():
+        return root
+    return None
+
+
+def _working_directory() -> Path:
+    return _source_checkout_root() or Path.cwd()
+
+
+def _workspace_directory(value: str) -> Path:
+    path = Path(value).expanduser()
+    try:
+        path = path.resolve(strict=True)
+    except OSError as exc:
+        raise ConfigurationError("The explicit workspace root does not exist.") from exc
+    if not path.is_dir():
+        raise ConfigurationError("The explicit workspace path is not a directory.")
+    return path
+
+
+def _redirect_uri_patterns() -> tuple[str, ...]:
+    print("Restrict which redirect URI the client may use? Leave blank to accept any.")
+    print("Gemini's callback is only learnable from a real connection, so blank is the")
+    print("normal choice for a first run. A trailing '*' matches a prefix.")
+    raw = input("Allowed redirect URI patterns, comma-separated []: ").strip()
+    if not raw:
+        return ()
+    return tuple(
+        validate_redirect_uri_pattern(part) for part in raw.split(",") if part.strip()
+    )
+
+def setup() -> int:
+    state_home = default_state_home()
+    print("This gateway is its own OAuth authorization server. No GitHub account, no")
+    print("upstream identity provider, and no browser sign-in page are involved.")
+    print("You define the client ID and secret here, then paste them into Gemini.")
+    print()
+    workspace_root = _workspace_directory(
+        input("Workspace root the agent may read and write (absolute path): ").strip()
+    )
+    ensure_state_outside_project(state_home, workspace_root)
+
+    hostname = validate_hostname(input("Public hostname, e.g. mcp.example.com: "))
+    print()
+    print("Dynamic client registration is disabled, so Gemini asks for these values")
+    print("under Advanced features on its custom-app screen.")
+    print()
+
+    client_id = (
+        input(f"OAuth client ID [{DEFAULT_CLIENT_ID}]: ").strip() or DEFAULT_CLIENT_ID
+    )
+    allowed_redirect_uris = _redirect_uri_patterns()
+    client_secret = generate_client_secret()
+
+    state_home = secure_private_directory(state_home)
+    config_path = state_home / CONFIG_NAME
+    if config_path.exists() or config_path.is_symlink():
+        answer = input(f"Replace existing configuration at {config_path}? [y/N] ").strip().lower()
+        if answer not in {"y", "yes"}:
+            print("Setup cancelled; existing configuration was left unchanged.")
+            return 0
+
+    config = GatewayConfig(
+        workspace_root=workspace_root,
+        public_hostname=hostname,
+        client_id=client_id,
+        client_secret=client_secret,
+        allowed_redirect_uris=allowed_redirect_uris,
+    )
+    write_configuration(state_home, config)
+    print()
+    print("Secure configuration saved outside the workspace at "
+          f"{config_path} (mode 0600).")
+    print()
+    print("Paste these into the Gemini custom-app screen:")
+    print(f"  MCP server URL:  {config.mcp_url}")
+    print(f"  Client ID:       {config.client_id}")
+    print(f"  Client secret:   {config.client_secret}")
+    print()
+    print("The secret is shown once here and stored in the configuration file. It is")
+    print("the only credential protecting the tools; treat it like a password.")
+    print("Next run: tinyswe-remote check")
+    return 0
+
+
+def _ctun_path() -> Path:
+    found = shutil.which("ctun")
+    if found:
+        path = Path(found).resolve()
+    else:
+        source_root = _source_checkout_root()
+        if source_root is None:
+            raise ConfigurationError(
+                "Cannot find an executable ctun on PATH; the existing wrapper is required."
+            )
+        path = (source_root.parent / "ctun").resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise ConfigurationError(
+            "Cannot find an executable ctun on PATH or at ../ctun beside the source "
+            "checkout; the existing wrapper is required."
+        )
+    return path
+
+
+def _check_tools(*, require_ctun: bool) -> Path | None:
+    missing = [tool for tool in ("bunx",) if shutil.which(tool) is None]
+    if require_ctun and shutil.which("cloudflared") is None:
+        missing.append("cloudflared")
+    if missing:
+        raise ConfigurationError(
+            f"Required user-installed command(s) not found on PATH: {', '.join(missing)}"
+        )
+    return _ctun_path() if require_ctun else None
+
+
+def check() -> int:
+    state_home = default_state_home()
+    config = read_configuration(state_home)
+    state_home = state_home.resolve(strict=True)
+    ctun = _check_tools(require_ctun=True)
+    print("Configuration and local prerequisites are ready; no network request was made.")
+    print(f"Workspace root: {config.workspace_root}")
+    print(f"OAuth client ID: {config.client_id}")
+    print(f"Client secret: stored in {state_home / CONFIG_NAME} (mode 0600)")
+    if config.allowed_redirect_uris:
+        print("Allowed redirect URIs: " + ", ".join(config.allowed_redirect_uris))
+    else:
+        print("Allowed redirect URIs: any (unrestricted; see README to pin one)")
+    print(f"Backend: {backend_spec()}")
+    print(f"Protected MCP URL: {config.mcp_url}")
+    print(f"Tunnel wrapper: {ctun}")
+    print("Run tinyswe-remote launch to start the gateway and invoke ctun.")
+    return 0
+
+
+def _valid_port(value: int) -> int:
+    if value < 1 or value > 65535:
+        raise ConfigurationError("Port must be between 1 and 65535.")
+    return value
+
+
+def _assert_port_available(port: int) -> None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((LOOPBACK_HOST, port))
+    except OSError as exc:
+        raise ConfigurationError(
+            f"Loopback port {port} is already in use or unavailable; refusing to start ctun."
+        ) from exc
+
+
+def _wait_for_gateway(
+    process: subprocess.Popen[bytes],
+    port: int,
+    readiness_id: str,
+    timeout: float = 30.0,
+) -> None:
+    deadline = time.monotonic() + timeout
+    readiness_path = f"/_tinyswe-remote-ready/{readiness_id}"
+    while time.monotonic() < deadline:
+        result = process.poll()
+        if result is not None:
+            raise ConfigurationError(f"Gateway exited before becoming ready (exit status {result}).")
+        connection = http.client.HTTPConnection(LOOPBACK_HOST, port, timeout=0.25)
+        try:
+            connection.request("GET", readiness_path)
+            response = connection.getresponse()
+            response.read()
+            if response.status == 204 and process.poll() is None:
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            connection.close()
+        time.sleep(0.1)
+    raise ConfigurationError("Gateway did not pass its private readiness check within 30 seconds.")
+
+
+def _stop_process_group(
+    process: subprocess.Popen[bytes] | None,
+    *,
+    terminate_group: bool = True,
+    grace_seconds: float = 10.0,
+) -> None:
+    if process is None:
+        return
+    process_group = process.pid
+    try:
+        if terminate_group:
+            os.killpg(process_group, signal.SIGTERM)
+        else:
+            process.terminate()
+    except ProcessLookupError:
+        pass
+
+    try:
+        process.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        pass
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(process_group, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    try:
+        process.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def launch(port: int) -> int:
+    port = _valid_port(port)
+    state_home = default_state_home()
+    config = read_configuration(state_home)
+    state_home = state_home.resolve(strict=True)
+    ctun = _check_tools(require_ctun=True)
+    assert ctun is not None
+    working_directory = _working_directory()
+
+    _assert_port_available(port)
+    readiness_id = secrets.token_urlsafe(24)
+
+    env = os.environ.copy()
+    env["FASTMCP_HOME"] = str(state_home / "fastmcp")
+    env["PYTHONUNBUFFERED"] = "1"
+    gateway_command = [
+        sys.executable,
+        "-P",
+        "-m",
+        "tinyswe_remote.gateway",
+        "--state-home",
+        str(state_home),
+        "--port",
+        str(port),
+        "--readiness-id",
+        readiness_id,
+    ]
+    gateway_process: subprocess.Popen[bytes] | None = None
+    tunnel_process: subprocess.Popen[bytes] | None = None
+    received_signal: int | None = None
+    previous_handlers: dict[int, object] = {}
+
+    def remember_signal(signum: int, _frame: object) -> None:
+        nonlocal received_signal
+        received_signal = signum
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        previous_handlers[signum] = signal.signal(signum, remember_signal)
+
+    try:
+        gateway_process = subprocess.Popen(
+            gateway_command,
+            cwd=working_directory,
+            env=env,
+            start_new_session=True,
+        )
+        _wait_for_gateway(gateway_process, port, readiness_id)
+        print(f"Gateway is listening on http://{LOOPBACK_HOST}:{port}/mcp.", flush=True)
+        print(
+            f"Starting existing ctun wrapper for {config.public_hostname}:{port}.",
+            flush=True,
+        )
+        tunnel_process = subprocess.Popen(
+            [str(ctun), str(port), config.public_hostname],
+            cwd=working_directory,
+            env=env,
+            start_new_session=True,
+        )
+        while True:
+            if received_signal is not None:
+                return 128 + received_signal
+            gateway_status = gateway_process.poll()
+            if gateway_status is not None:
+                raise ConfigurationError(f"Gateway stopped unexpectedly (exit status {gateway_status}).")
+            tunnel_status = tunnel_process.poll()
+            if tunnel_status is not None:
+                return tunnel_status
+            time.sleep(0.2)
+    finally:
+        _stop_process_group(tunnel_process)
+        _stop_process_group(gateway_process, terminate_group=False)
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+
+
+def _build_parser():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="tinyswe-remote",
+        description="Configure and run the local tinyswe-mcp OAuth gateway.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("setup", help="securely collect gateway and allowlist configuration")
+    commands.add_parser(
+        "check", help="validate configuration and local prerequisites without launching a tunnel"
+    )
+    launch_parser = commands.add_parser(
+        "launch", help="run the authenticated gateway and invoke ctun"
+    )
+    launch_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    return parser
+
+
+def main() -> int:
+    args = _build_parser().parse_args()
+    try:
+        if args.command == "setup":
+            return setup()
+        if args.command == "check":
+            return check()
+        if args.command == "launch":
+            return launch(args.port)
+        raise AssertionError("unreachable command")
+    except (EOFError, KeyboardInterrupt):
+        # Ctrl+D or Ctrl+C at a prompt is a cancel, not a crash.
+        print("\ntinyswe-remote: cancelled; no changes were written.", file=sys.stderr)
+        return 130
+    except (ConfigurationError, OSError, RuntimeError, ValueError) as exc:
+        print(f"tinyswe-remote: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

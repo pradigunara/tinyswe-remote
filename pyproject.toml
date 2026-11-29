@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tinyswe-remote"
+version = "0.1.0"
+description = "A private OAuth gateway for a local tinyswe-mcp server"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "fastmcp==4.1.0",
+]
+
+[project.scripts]
+tinyswe-remote = "tinyswe_remote.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["tinyswe_remote"]
