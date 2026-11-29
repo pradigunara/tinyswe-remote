@@ -55,7 +55,7 @@ Pin a tag when you want a stable build. A bare URL tracks the default branch and
 next install:
 
 ```sh
-uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.1'
+uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.3'
 ```
 
 SSH works the same way, for a private fork or an SSH-only setup:
@@ -67,7 +67,7 @@ uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git'
 To upgrade later, reinstall with `--force`, because `uv` keeps the existing tool version otherwise:
 
 ```sh
-uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.1'
+uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.3'
 ```
 
 From a local checkout, which is what you want while developing:
@@ -233,7 +233,7 @@ All of the following ran on loopback with a real gateway process and a real back
   backend's `tools.root` matched it.
 - A configuration written by an earlier release, which still contains `workspace_root`, loads
   unchanged.
-- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.4.1`, resolved
+- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.4.2`, resolved
   by `bunx` from GitHub rather than a local checkout.
 
 Not exercised: a real Gemini web connection. That needs your hostname, a live tunnel, and the Gemini
@@ -249,3 +249,5 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   `launch` exposes the directory it is run from, unless `TINYSWE_MCP_ROOT` is set. An existing
   configuration that still contains `workspace_root` loads unchanged, and the stored value is simply
   ignored. This is a behaviour change: launch from the project you want to expose.
+- `v0.1.3` pins the backend to `#v0.4.2`, which puts a blank line between narrated steps so they no
+  longer run together into one paragraph. Pin `v0.1.3` or later.
