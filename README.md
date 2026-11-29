@@ -200,7 +200,7 @@ All of the following ran on loopback with a real gateway process and a real back
 - With `allowed_redirect_uris` set to `https://gemini.google.com/*`, a matching callback redirects and
   a foreign one is refused with `400 invalid_request`.
 - `setup` and `check` run end to end and write a `0600` configuration.
-- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.4.0`, resolved
+- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.4.1`, resolved
   by `bunx` from GitHub rather than a local checkout.
 
 Not exercised: a real Gemini web connection. That needs your hostname, a live tunnel, and the Gemini

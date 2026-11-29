@@ -21,7 +21,7 @@ DEFAULT_CLIENT_ID = "tinyswe-remote"
 # The backend is a published, pinned build of tinyswe-mcp. Pinning matters here:
 # `bunx github:...` re-resolves when the specifier changes, so an unpinned spec
 # would silently upgrade the server under a running gateway.
-DEFAULT_BACKEND_SPEC = "github:pradigunara/tinyswe-mcp#v0.4.0"
+DEFAULT_BACKEND_SPEC = "github:pradigunara/tinyswe-mcp#v0.4.1"
 
 # A hostname, not a URL: the scheme is always https, and the path is always /mcp.
 HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
