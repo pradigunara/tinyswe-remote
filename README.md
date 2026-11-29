@@ -55,7 +55,7 @@ Pin a tag when you want a stable build. A bare URL tracks the default branch and
 next install:
 
 ```sh
-uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.0'
+uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.1'
 ```
 
 SSH works the same way, for a private fork or an SSH-only setup:
@@ -67,7 +67,7 @@ uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git'
 To upgrade later, reinstall with `--force`, because `uv` keeps the existing tool version otherwise:
 
 ```sh
-uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.0'
+uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.1.1'
 ```
 
 From a local checkout, which is what you want while developing:
@@ -205,3 +205,10 @@ All of the following ran on loopback with a real gateway process and a real back
 
 Not exercised: a real Gemini web connection. That needs your hostname, a live tunnel, and the Gemini
 account eligibility rules (personal account, 18+, US, activity on). Try it first.
+
+## Releases
+
+- `v0.1.0` is the first published build. It pins the `tinyswe-mcp` backend to `#v0.4.0`.
+- `v0.1.1` pins the backend to `#v0.4.1`, so remote clients get the narration rule that stops a run
+  of tool calls from appearing as an empty answer. It also fixes the `setup` help text, which still
+  described an allowlist the gateway no longer has. Pin `v0.1.1` or later.
