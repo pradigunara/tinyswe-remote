@@ -23,6 +23,7 @@ from .config import (
     ensure_state_outside_project,
     generate_client_secret,
     read_configuration,
+    resolve_workspace_root,
     secure_private_directory,
     validate_hostname,
     validate_redirect_uri_pattern,
@@ -39,17 +40,6 @@ def _source_checkout_root() -> Path | None:
 
 def _working_directory() -> Path:
     return _source_checkout_root() or Path.cwd()
-
-
-def _workspace_directory(value: str) -> Path:
-    path = Path(value).expanduser()
-    try:
-        path = path.resolve(strict=True)
-    except OSError as exc:
-        raise ConfigurationError("The explicit workspace root does not exist.") from exc
-    if not path.is_dir():
-        raise ConfigurationError("The explicit workspace path is not a directory.")
-    return path
 
 
 def _redirect_uri_patterns() -> tuple[str, ...]:
@@ -69,10 +59,9 @@ def setup() -> int:
     print("upstream identity provider, and no browser sign-in page are involved.")
     print("You define the client ID and secret here, then paste them into Gemini.")
     print()
-    workspace_root = _workspace_directory(
-        input("Workspace root the agent may read and write (absolute path): ").strip()
-    )
-    ensure_state_outside_project(state_home, workspace_root)
+    print("The workspace root is not configured here. Launch exposes the directory you")
+    print("run it from, or TINYSWE_MCP_ROOT when that is set.")
+    print()
 
     hostname = validate_hostname(input("Public hostname, e.g. mcp.example.com: "))
     print()
@@ -95,7 +84,6 @@ def setup() -> int:
             return 0
 
     config = GatewayConfig(
-        workspace_root=workspace_root,
         public_hostname=hostname,
         client_id=client_id,
         client_secret=client_secret,
@@ -103,8 +91,7 @@ def setup() -> int:
     )
     write_configuration(state_home, config)
     print()
-    print("Secure configuration saved outside the workspace at "
-          f"{config_path} (mode 0600).")
+    print(f"Secure configuration saved at {config_path} (mode 0600).")
     print()
     print("Paste these into the Gemini custom-app screen:")
     print(f"  MCP server URL:  {config.mcp_url}")
@@ -152,8 +139,10 @@ def check() -> int:
     config = read_configuration(state_home)
     state_home = state_home.resolve(strict=True)
     ctun = _check_tools(require_ctun=True)
+    root, source = resolve_workspace_root()
+    ensure_state_outside_project(state_home, root)
     print("Configuration and local prerequisites are ready; no network request was made.")
-    print(f"Workspace root: {config.workspace_root}")
+    print(f"Workspace root: {root} (from {source})")
     print(f"OAuth client ID: {config.client_id}")
     print(f"Client secret: stored in {state_home / CONFIG_NAME} (mode 0600)")
     if config.allowed_redirect_uris:
@@ -260,6 +249,9 @@ def launch(port: int) -> int:
     assert ctun is not None
     working_directory = _working_directory()
 
+    root, root_source = resolve_workspace_root()
+    ensure_state_outside_project(state_home, root)
+
     _assert_port_available(port)
     readiness_id = secrets.token_urlsafe(24)
 
@@ -277,6 +269,8 @@ def launch(port: int) -> int:
         str(port),
         "--readiness-id",
         readiness_id,
+        "--workspace-root",
+        str(root),
     ]
     gateway_process: subprocess.Popen[bytes] | None = None
     tunnel_process: subprocess.Popen[bytes] | None = None
@@ -298,6 +292,7 @@ def launch(port: int) -> int:
             start_new_session=True,
         )
         _wait_for_gateway(gateway_process, port, readiness_id)
+        print(f"Workspace root: {root} (from {root_source}).", flush=True)
         print(f"Gateway is listening on http://{LOOPBACK_HOST}:{port}/mcp.", flush=True)
         print(
             f"Starting existing ctun wrapper for {config.public_hostname}:{port}.",

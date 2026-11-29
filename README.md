@@ -23,8 +23,8 @@ as your user, anywhere.
 There is no per-user identity here. The secret is the only credential, so anyone who learns it has
 full access, and there is no allowlist to fall back on. That is the trade you make for having no
 external identity provider. If it is not acceptable, run this gateway inside a container with only the
-workspace bind-mounted, and point the workspace root at the mount path. That is the only measure here
-that constrains a determined caller.
+project directory bind-mounted, and launch from the mount path. That is the only measure here that
+constrains a determined caller.
 
 If you would rather have an identity check, use GitHub or Google as the upstream provider instead
 (`OAuthProxy` plus a token verifier). That path costs one console visit and one browser sign-in.
@@ -85,16 +85,17 @@ tinyswe-remote check
 
 `setup` asks for:
 
-- the workspace root the agent may read and write (absolute path);
 - the public hostname, for example `mcp.example.com`;
 - an OAuth client ID, default `tinyswe-remote` (not a secret; you type it into Gemini);
 - optional redirect URI restrictions (blank is the normal first-run answer);
 - then it generates a 256-bit client secret.
 
+It does **not** ask for a workspace root. That is a launch-time fact, described below.
+
 It prints the three values to paste into Gemini, and writes them to
 `$XDG_DATA_HOME/tinyswe-remote` (or `~/.local/share/tinyswe-remote`), directory mode `0700`, file
 mode `0600`. Override the location with `TINYSWE_REMOTE_HOME`. Setup refuses a state directory inside
-the workspace, inside this project, or inside any Git worktree.
+this project or inside any Git worktree.
 
 The secret is shown once, at setup. It is not printed again: `check` names the file that holds it.
 
@@ -104,8 +105,30 @@ print the secret.
 ## 2. Launch
 
 ```sh
+cd ~/projects/my-project
 tinyswe-remote launch
 ```
+
+**The directory you run it from becomes the workspace root.** The agent may read and write inside it
+and nowhere else. Run launch from the project you want to expose, and the root follows you between
+projects with no configuration step.
+
+The root is resolved in this order:
+
+1. **`TINYSWE_MCP_ROOT`**, if set. Same variable the backend itself reads, so one name never means
+   two different things.
+2. **The current directory**, otherwise.
+
+`launch` prints which root it chose and where the value came from, before the tunnel opens:
+
+```text
+Workspace root: /home/you/projects/my-project (from the current directory).
+Gateway is listening on http://127.0.0.1:8766/mcp.
+```
+
+A root of `/` or your home directory is refused, because "paths cannot escape the root" means
+nothing when the root is everything. So is a directory that does not exist, and a path that is a
+file. Set `TINYSWE_MCP_ROOT` to a specific directory instead.
 
 The gateway binds `127.0.0.1:8766`, then `ctun` tunnels it to your hostname. An alternate local port
 is available with `--port N`; the public MCP URL does not change.
@@ -170,6 +193,10 @@ SDK ships the modern era, the pin can be dropped, but nothing breaks if it is no
   intercepted code cannot be exchanged without the secret, and PKCE ties the code to the requester's
   own verifier. Set `allowed_redirect_uris` in the configuration (re-run `setup` with a pattern such as
   `https://gemini.google.com/*`) to pin it once you know Gemini's callback.
+- **The workspace root is chosen at launch, never stored.** Run `launch` from the project you want to
+  expose, or set `TINYSWE_MCP_ROOT`. A root of `/` or your home directory is refused, as is a path
+  that does not exist. The gateway also refuses to start when the private state directory would sit
+  inside the exposed root.
 - **Tokens live in memory.** Restarting the gateway invalidates every access and refresh token, so
   Gemini must re-authorize. Nothing is persisted, so nothing leaks from disk.
 - **The HTTP app binds loopback only.** Do not put an unauthenticated reverse proxy in front of it.
@@ -200,6 +227,12 @@ All of the following ran on loopback with a real gateway process and a real back
 - With `allowed_redirect_uris` set to `https://gemini.google.com/*`, a matching callback redirects and
   a foreign one is refused with `400 invalid_request`.
 - `setup` and `check` run end to end and write a `0600` configuration.
+- Workspace-root resolution: the caller's directory is used by default, `TINYSWE_MCP_ROOT` overrides
+  it, and `/`, the home directory, a missing path, and a file are all refused with a message naming
+  the fix. A `launch` run from a subdirectory reported that subdirectory as the root, and the
+  backend's `tools.root` matched it.
+- A configuration written by an earlier release, which still contains `workspace_root`, loads
+  unchanged.
 - The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.4.1`, resolved
   by `bunx` from GitHub rather than a local checkout.
 
@@ -212,3 +245,7 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
 - `v0.1.1` pins the backend to `#v0.4.1`, so remote clients get the narration rule that stops a run
   of tool calls from appearing as an empty answer. It also fixes the `setup` help text, which still
   described an allowlist the gateway no longer has. Pin `v0.1.1` or later.
+- `v0.1.2` moves the workspace root out of the configuration. `setup` no longer asks for it, and
+  `launch` exposes the directory it is run from, unless `TINYSWE_MCP_ROOT` is set. An existing
+  configuration that still contains `workspace_root` loads unchanged, and the stored value is simply
+  ignored. This is a behaviour change: launch from the project you want to expose.

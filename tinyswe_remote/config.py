@@ -36,7 +36,6 @@ class ConfigurationError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class GatewayConfig:
-    workspace_root: Path
     public_hostname: str
     client_id: str
     client_secret: str
@@ -110,6 +109,46 @@ def ensure_state_outside_project(state_home: Path, workspace_root: Path) -> None
             raise ConfigurationError(
                 "Keep gateway secrets outside Git worktrees; choose a private state directory outside the repository."
             )
+
+def resolve_workspace_root(explicit: str | None = None) -> tuple[Path, str]:
+    """The directory the agent may read and write, resolved at launch.
+
+    Not stored in the configuration on purpose. The gateway is started from the
+    project a user wants to expose, so the caller's directory is the only default
+    that stays correct when they move between projects. `TINYSWE_MCP_ROOT`
+    overrides it, and it is deliberately the same variable the backend reads, so
+    one name cannot mean two different things.
+
+    A root of `/` or the home directory is refused here rather than at the
+    backend. The backend refuses it too, but by then the tunnel is already up and
+    the failure arrives as an opaque MCP error.
+    """
+    configured = (explicit or "").strip() or os.environ.get("TINYSWE_MCP_ROOT", "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        source = "TINYSWE_MCP_ROOT"
+    else:
+        candidate = Path.cwd()
+        source = "the current directory"
+
+    try:
+        root = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ConfigurationError(
+            f"The workspace root does not exist: {candidate}. "
+            "Run launch from the project directory, or set TINYSWE_MCP_ROOT."
+        ) from exc
+    if not root.is_dir():
+        raise ConfigurationError(f"The workspace root is not a directory: {root}")
+
+    home = Path.home().resolve()
+    if root == Path(root.anchor) or root == home:
+        raise ConfigurationError(
+            f"Refusing to expose {root} as the workspace root, because confinement would allow "
+            "the entire filesystem. Run launch from the project directory, or set "
+            "TINYSWE_MCP_ROOT to a specific directory."
+        )
+    return root, source
 
 def secure_private_tree(root: Path) -> None:
     root = secure_private_directory(root)
@@ -200,29 +239,19 @@ def read_configuration(state_home: Path) -> GatewayConfig:
     state_home = Path(os.path.abspath(state_home.expanduser()))
     values = _read_json(state_home / CONFIG_NAME)
     expected = {
-        "workspace_root",
         "public_hostname",
         "client_id",
         "client_secret",
         "allowed_redirect_uris",
     }
-    if set(values) != expected:
+    # `workspace_root` was stored in an earlier release. It is now a launch-time
+    # fact, so an old file that still carries it is read rather than rejected.
+    if set(values) - {"workspace_root"} != expected:
         raise ConfigurationError(
             f"Configuration fields are incomplete or unexpected at {state_home / CONFIG_NAME}; "
             "run `tinyswe-remote setup`."
         )
 
-    root_value = values.get("workspace_root")
-    if not isinstance(root_value, str) or not root_value.strip():
-        raise ConfigurationError("Configured workspace root is missing.")
-    workspace_root = Path(root_value).expanduser()
-    try:
-        workspace_root = workspace_root.resolve(strict=True)
-    except OSError as exc:
-        raise ConfigurationError("Configured workspace root is unavailable.") from exc
-    if not workspace_root.is_dir():
-        raise ConfigurationError("Configured workspace root is not a directory.")
-    ensure_state_outside_project(state_home, workspace_root)
     state_home = secure_private_directory(state_home)
     _secure_private_file(state_home / CONFIG_NAME)
 
@@ -248,7 +277,6 @@ def read_configuration(state_home: Path) -> GatewayConfig:
     )
 
     return GatewayConfig(
-        workspace_root=workspace_root,
         public_hostname=public_hostname,
         client_id=client_id,
         client_secret=client_secret,
@@ -257,12 +285,10 @@ def read_configuration(state_home: Path) -> GatewayConfig:
 
 def write_configuration(state_home: Path, config: GatewayConfig) -> Path:
     state_home = Path(os.path.abspath(state_home.expanduser()))
-    ensure_state_outside_project(state_home, config.workspace_root)
     state_home = secure_private_directory(state_home)
     path = state_home / CONFIG_NAME
     temporary = state_home / f".{CONFIG_NAME}.{secrets.token_hex(8)}.tmp"
     payload = {
-        "workspace_root": str(config.workspace_root),
         "public_hostname": config.public_hostname,
         "client_id": config.client_id,
         "client_secret": config.client_secret,

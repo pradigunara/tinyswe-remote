@@ -7,5 +7,7 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 127
 fi
 
-cd -- "$ROOT"
+# The caller's directory is the workspace root when TINYSWE_MCP_ROOT is unset,
+# so this must not `cd` into the checkout. `--project` locates the environment
+# without changing the working directory.
 exec uv run --locked --project "$ROOT" --python 3.13 tinyswe-remote "$@"
