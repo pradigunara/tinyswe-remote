@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -11,6 +10,7 @@ from .config import (
     LOOPBACK_HOST,
     GatewayConfig,
     backend_spec,
+    bunx_path,
     read_configuration,
     secure_private_directory,
     secure_private_tree,
@@ -24,10 +24,7 @@ BACKEND_MAX_TIMEOUT_DEFAULT = "900"
 
 
 def _bunx_path() -> str:
-    found = shutil.which("bunx")
-    if found is None:
-        raise RuntimeError("bunx is required to launch the tinyswe-mcp stdio backend.")
-    return found
+    return bunx_path()
 
 
 def _backend_environment(workspace_root: Path, event_log: Path | None) -> dict[str, str]:
@@ -169,6 +166,9 @@ def _new_app(
     from fastmcp import FastMCP
     from starlette.responses import Response
 
+    # `auth=None` is the superassistant mode: the proxy runs on this machine and
+    # is the only client, so there is no remote caller to authenticate. The app
+    # still binds loopback only.
     app = FastMCP("tinyswe-remote gateway", auth=auth_provider)
     app.provider_error_strategy = "raise"
     app.mount(_new_backend(workspace_root, backend_umask, event_log))
@@ -219,9 +219,10 @@ def run_production(
     workspace_root: Path,
     event_log: Path | None,
     parent_pid: int | None = None,
+    authenticate: bool = True,
 ) -> None:
     backend_umask = os.umask(0o077)
-    config: GatewayConfig = read_configuration(state_home)
+    config: GatewayConfig | None = read_configuration(state_home) if authenticate else None
     state_home = secure_private_directory(state_home)
     fastmcp_home = secure_private_directory(state_home / "fastmcp")
     os.environ["FASTMCP_HOME"] = str(fastmcp_home)
@@ -230,7 +231,9 @@ def run_production(
     if parent_pid is not None:
         _exit_with_parent(parent_pid)
 
-    auth_provider = _auth_provider(config, _public_base_url(config))
+    auth_provider = (
+        _auth_provider(config, _public_base_url(config)) if config is not None else None
+    )
     secure_private_tree(fastmcp_home)
     app = _new_app(auth_provider, workspace_root, backend_umask, readiness_id, event_log)
     app.run(transport="http", host=LOOPBACK_HOST, port=port)
@@ -248,6 +251,9 @@ def main() -> int:
     parser.add_argument("--event-log", type=Path, default=None)
     # Optional: when set, the gateway exits if this process disappears.
     parser.add_argument("--parent-pid", type=int, default=None)
+    # The superassistant mode runs the gateway behind a local proxy, so there is
+    # no remote client to authenticate. Loopback binding is the whole boundary.
+    parser.add_argument("--no-auth", action="store_true")
     arguments = parser.parse_args()
     if not 1 <= arguments.port <= 65535:
         print("Gateway port must be between 1 and 65535.", file=sys.stderr)
@@ -260,6 +266,7 @@ def main() -> int:
             arguments.workspace_root,
             arguments.event_log,
             arguments.parent_pid,
+            authenticate=not arguments.no_auth,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"tinyswe-remote gateway failed: {exc}", file=sys.stderr)

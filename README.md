@@ -1,10 +1,16 @@
 # tinyswe-remote
 
-A private OAuth gateway for a local [tinyswe-mcp](../tinyswe-mcp) server.
+A private gateway for a local [tinyswe-mcp](../tinyswe-mcp) server, with two front-ends.
 
-`tinyswe-mcp` speaks stdio, which is right for a local client and useless for a web client. This
-gateway runs it behind an HTTP MCP endpoint with its own OAuth 2.1 authorization server, so a remote
-client such as Gemini web can connect and use the tools.
+`tinyswe-mcp` speaks stdio, which is right for a local client and useless for a web client. This tool
+runs it behind an HTTP MCP endpoint and puts one of two things in front of it:
+
+| Mode | Front-end | For |
+| --- | --- | --- |
+| `launch` | `ctun` tunnel at your hostname, with its own OAuth 2.1 server | a remote web client such as Gemini |
+| `launch --superassistant` | the MCP SuperAssistant proxy on `localhost:3006/sse` | the MCP SuperAssistant browser extension |
+
+Both modes run the same gateway and the same live view, so the tool calls look the same either way.
 
 The structure is copied from [serena-remote](../serena-remote). The differences are the backend
 (`bunx github:pradigunara/tinyswe-mcp#<tag>` instead of `uvx serena start-mcp-server`) and the
@@ -32,12 +38,15 @@ If you would rather have an identity check, use GitHub or Google as the upstream
 ## Prerequisites
 
 - `uv` (which runs this tool), and Python 3.13.
-- `bunx` on `PATH`, since the backend is a published `tinyswe-mcp` build.
-- `ctun` and `cloudflared` on `PATH`. A source checkout can also use `../ctun` as a fallback.
-- A hostname you control.
+- `bunx` on `PATH`, since the backend is a published `tinyswe-mcp` build and the proxy mode adds the
+  published MCP SuperAssistant proxy.
+- For the tunnel mode: `ctun` and `cloudflared` on `PATH`. A source checkout can also use `../ctun` as
+  a fallback.
+- A hostname you control, for the tunnel mode only.
 
 The gateway pins FastMCP 4.1.0 in `pyproject.toml` and `uv.lock`. The backend spec is pinned in
-`tinyswe_remote/config.py` (`DEFAULT_BACKEND_SPEC`); override it with `TINYSWE_MCP_SPEC`.
+`tinyswe_remote/config.py` (`DEFAULT_BACKEND_SPEC`); override it with `TINYSWE_MCP_SPEC`. The
+superassistant proxy tracks `@latest`; pin it with `TINYSWE_PROXY_SPEC`.
 
 ## Install
 
@@ -77,6 +86,9 @@ uv tool install .
 ```
 
 ## 1. Setup and check
+
+Skip this section if you only want the [MCP SuperAssistant mode](#3-or-mcp-superassistant-mode): that
+mode needs no hostname and no credentials.
 
 ```sh
 tinyswe-remote setup
@@ -199,7 +211,126 @@ The gateway runs in its own session, so a terminal interrupt reaches only `launc
 the tunnel and the gateway in that order. If `launch` is killed outright, the gateway notices its
 parent is gone and exits within a second, so it cannot orphan a listener and block the next launch.
 
-## 3. Configure Gemini web
+## 3. Or: MCP SuperAssistant mode
+
+If you use the [MCP SuperAssistant](https://github.com/srbhptl39/MCP-SuperAssistant) browser
+extension, you do not need a tunnel, a hostname, or OAuth. Run:
+
+```sh
+cd ~/projects/my-project
+tinyswe-remote launch --superassistant
+```
+
+This starts the same gateway, then puts the published
+[`@srbhptl39/mcp-superassistant-proxy`](https://www.npmjs.com/package/@srbhptl39/mcp-superassistant-proxy)
+in front of it on `localhost:3006`. Point the extension at:
+
+```text
+http://localhost:3006/sse
+```
+
+No `setup` is needed for this mode. The state directory is created on first launch, because the
+activity log and the generated proxy config still live there.
+
+```text
+Workspace root: /home/you/projects/my-project (from the current directory).
+Gateway is listening on http://127.0.0.1:8766/mcp.
+Starting MCP SuperAssistant proxy on localhost:3006.
+  SSE URL for the extension: http://localhost:3006/sse
+  Tools are named tinyswe.code and tinyswe.skill.
+  Proxy log: ~/.local/share/tinyswe-remote/superassistant.log
+```
+
+### Why the real proxy, not a reimplementation
+
+The extension depends on details of the proxy's SSE dialect and on its `server.tool` naming: a call to
+`tinyswe.code` is routed to the `tinyswe` server, and any saved prompt refers to those names. Running
+the published proxy keeps that contract, and keeps the multi-server bundling described below.
+
+The proxy spec is in `tinyswe_remote/config.py` (`DEFAULT_PROXY_SPEC`) and tracks `@latest`, unlike
+the backend. The proxy is the compatibility layer between the extension and this gateway, and it is
+still 0.1.x, so a stale pin is more likely to hurt than a surprise upgrade. The cost is that `bunx`
+re-resolves on every launch, which needs network. Pin it for a reproducible launch:
+
+```sh
+TINYSWE_PROXY_SPEC='@srbhptl39/mcp-superassistant-proxy@0.1.9' tinyswe-remote launch --superassistant
+```
+
+### Bundled servers: `tinyswe` and `exa`
+
+One SSE endpoint serves both. The proxy config written at each launch contains:
+
+| Server | Entry | Source |
+| --- | --- | --- |
+| `tinyswe` | `http://127.0.0.1:<port>/mcp` | generated, points at the running gateway |
+| `exa` | `https://mcp.exa.ai/mcp` | bundled default |
+
+Tools appear as `tinyswe.code`, `tinyswe.skill`, `exa.web_search_exa`, and so on.
+
+Precedence, lowest first: bundled servers, then the previously generated
+`~/.local/share/tinyswe-remote/superassistant.json`, then `--proxy-config`. So a server you add
+yourself survives the next launch, and an explicit import wins over everything:
+
+```sh
+tinyswe-remote launch --superassistant --proxy-config ~/.toolbox/assets/tinyswe-proxy/config.json
+```
+
+That command is the migration path from a hand-written proxy config. Only the `tinyswe` entry is
+replaced; every other server is kept, and the imported file is never modified.
+
+The proxy log holds one line per request and is appended across launches, so a failed start can be
+inspected after the fact.
+
+### Options
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--proxy-port` | `3006` | SSE port the extension connects to |
+| `--proxy-host` | `localhost` | bind address; loopback only, see below |
+| `--proxy-config` | none | existing proxy config to import |
+| `--port` | `8766` | the gateway's own loopback port |
+| `--plain` | off | append activity lines instead of drawing the live view |
+
+`--proxy-host` accepts only `localhost`, `127.0.0.1`, or `::1`. This mode has no authentication,
+because a browser extension cannot send a client secret, so a wider bind would publish a shell. A
+Windows Chrome reaches WSL2's loopback through the default localhost forwarding, so loopback is also
+enough there.
+
+### The live view in this mode
+
+The header shows both processes, since either can fail on its own:
+
+```text
+╭──────────────────────────────────────╮╭──────────────────────────────────────╮
+│ sse                                  ││ mcp                                  │
+│ up                                   ││ up                                   │
+│ localhost:3006/sse                   ││ 127.0.0.1:8766/mcp                   │
+╰──────────────────────────────────────╯╰──────────────────────────────────────╯
+╭──────────────────────────── activity  5 event(s) ────────────────────────────╮
+│20:24:19  ✓  code                         45ms  done                        │
+│20:24:19  ✓    └ writeFile demo.txt        1ms  +3 b                        │
+│20:24:19  ✓    └ readFile  demo.txt        1ms  5 ch                        │
+│20:24:19  ✓    └ run       echo tui-demo   8ms  exit 0                      │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+Calls to `exa` do not appear here, because they go straight from the proxy to Exa and never reach the
+gateway. Only the `tinyswe` tools are logged, which is what the log is for.
+
+If the proxy exits, `launch` reports the exit status and stops the gateway, so a dead proxy never
+leaves a gateway running unattended.
+
+### Long calls through the extension
+
+The proxy itself has a one-hour cap on a downstream call, so nothing in this chain cuts a call at 30
+or 60 seconds. The extension does: its bridge times out at 30 seconds and its MCP client at 60. That
+limit is compiled into the extension bundle and is patched separately; see the `tinyswe-proxy` skill.
+`TINYSWE_MCP_TIMEOUT` in the backend only matters once the extension is patched.
+
+The backend gets `TINYSWE_MCP_TIMEOUT=600` and `TINYSWE_MCP_MAX_TIMEOUT=900` in this mode too, because
+`launch` sets them for both front-ends.
+
+## 4. Configure Gemini web
 
 Gemini web asks for OAuth credentials only when the server does not support dynamic client
 registration. This gateway disables it, so the fields appear under **Advanced features**.
@@ -215,8 +346,10 @@ exchanges it at `/token` with the secret. The first tool call happens a second o
 
 ## How the pieces fit
 
-```
-Gemini web ──OAuth 2.1 (discovery, PKCE, client secret)──> gateway ──stdio──> bunx tinyswe-mcp
+```text
+Gemini web ──OAuth 2.1 (discovery, PKCE, client secret)──> ctun ──> gateway ──stdio──> bunx tinyswe-mcp
+                                                                       │
+browser extension ──SSE (no auth, loopback)──> superassistant proxy ───┘  (+ exa, direct)
 ```
 
 The gateway is the authorization server and the resource server in one process. It serves:
@@ -225,8 +358,19 @@ The gateway is the authorization server and the resource server in one process. 
 - `/.well-known/oauth-protected-resource/mcp`;
 - `/authorize`, which issues a code immediately;
 - `/token`, which requires the client secret;
-- `/mcp`, which requires a bearer token;
+- `/mcp`, which requires a bearer token, or no token at all in `--superassistant` mode;
 - `/_tinyswe-remote-ready/<id>`, a per-process readiness probe used by `launch`.
+
+The two front-ends are adapters over one interface in `tinyswe_remote/modes.py`:
+
+| Class | Exposes | Authentication |
+| --- | --- | --- |
+| `CloudflareTunnel` | the gateway at your hostname via `ctun` | OAuth, mandatory |
+| `Superassistant` | the gateway on loopback via the proxy | none, loopback only |
+
+`launch` is the facade: it starts the gateway, asks the adapter for its header panels, waits for
+readiness, polls for a failure, and stops it. The adapter also decides whether the gateway runs with
+authentication, which is why the OAuth path is unchanged and the proxy path needs no credentials.
 
 ### Where the activity comes from
 
@@ -325,6 +469,10 @@ non-browser user agents, including Python's `urllib`. Use `curl`, which is accep
 - **The HTTP app binds loopback only.** Do not put an unauthenticated reverse proxy in front of it.
   `ctun` exposes exactly the bound service, and `launch` verifies a per-process readiness route before
   invoking the tunnel, so it cannot tunnel a different service that happens to hold the port.
+- **The superassistant mode has no authentication at all.** It exists because a browser extension
+  cannot send a client secret. The only boundary is that the proxy may bind loopback, which `launch`
+  enforces by refusing any other `--proxy-host`. Anyone with access to your browser profile can run
+  commands as you through it, which is the same trust you give the extension itself.
 - **Files the agent writes are created with umask `077`**, so a remote caller cannot produce
   world-readable files.
 - **The backend gets `TINYSWE_MCP_TIMEOUT=600` and `TINYSWE_MCP_MAX_TIMEOUT=900` by default**, since a
@@ -367,6 +515,27 @@ All of the following ran on loopback with a real gateway process and a real back
 - The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.5.1`, resolved
   by `bunx` from GitHub rather than a local checkout.
 
+For the superassistant mode, on loopback with a real gateway, a real backend, and the published proxy:
+
+- `launch --superassistant` wrote a proxy config containing both `tinyswe` (pointing at the running
+  gateway) and the bundled `exa`, and the proxy connected to both (`Server exa has 2 tools`,
+  `Server tinyswe has 2 tools`).
+- Through `http://localhost:3006/sse`, `tools/list` returned `tinyswe.code`, `tinyswe.skill`,
+  `exa.web_search_exa`, and `exa.web_fetch_exa`; a `tinyswe.code` call and an `exa.web_search_exa`
+  call both returned results.
+- The live view drew the `sse` and `mcp` panels, both `up`, with the `code` call and its nested
+  `writeFile`, `readFile`, and `run` rows.
+- Ctrl+C returned `130` and left no listener on either port; a second launch then started cleanly.
+- A second launch on a busy proxy port refused with a message naming the port.
+- `--proxy-host 0.0.0.0` was refused, because that mode has no authentication.
+- `check --superassistant` reported the backend, the proxy, and the bundled servers without reading
+  any OAuth configuration.
+- Config precedence: a seed config overrode the bundled `exa` URL, its extra server was kept across
+  a later launch, and the `tinyswe` entry followed the current gateway port each time.
+- The tunnel mode was re-run after the refactor: the view drew the `tunnel` panel, a stub `ctun`
+  started, an unauthenticated `POST /mcp` still returned `401` with `WWW-Authenticate`, and Ctrl+C
+  returned `130`.
+
 Not exercised: a real Gemini web connection. That needs your hostname, a live tunnel, and the Gemini
 account eligibility rules (personal account, 18+, US, activity on). Try it first.
 
@@ -394,3 +563,10 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   the remote side kept the old secret and `/token` answered `401`, which presents as "cannot connect".
   Every prompt now defaults to the current value, and `--rotate-secret` is the explicit opt-in. Pin
   `v0.2.2` or later.
+- `v0.3.0` adds the superassistant mode: `launch --superassistant` serves the published MCP
+  SuperAssistant proxy on `localhost:3006/sse` instead of a public OAuth tunnel, with the same gateway
+  and the same live view. The proxy config bundles `exa` alongside the generated `tinyswe` entry, and
+  `--proxy-config` imports an existing file without modifying it. The two front-ends are now adapters
+  in `tinyswe_remote/modes.py`, and `check --superassistant` covers the mode that needs no OAuth
+  configuration. The proxy spec tracks `@latest`, since it is the compatibility layer with the
+  extension; `TINYSWE_PROXY_SPEC` pins it.

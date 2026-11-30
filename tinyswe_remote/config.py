@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,37 @@ from typing import Any
 CONFIG_NAME = "config.json"
 DEFAULT_PORT = 8766
 LOOPBACK_HOST = "127.0.0.1"
+
+# The superassistant mode fronts the gateway with the MCP SuperAssistant proxy,
+# so a browser extension speaks its SSE dialect. The proxy's default port is
+# 3006, which is what an extension already configured against it expects.
+DEFAULT_PROXY_PORT = 3006
+DEFAULT_PROXY_HOST = "localhost"
+
+# Tracks `@latest`, unlike the backend. The proxy is the compatibility layer
+# between the extension and this gateway, and it is still 0.1.x, so fixes land
+# often and a stale pin is more likely to hurt than a surprise upgrade. The cost
+# is that `bunx` re-resolves on every launch, which needs network. Pin it with
+# TINYSWE_PROXY_SPEC when you want a reproducible launch, for example
+# "@srbhptl39/mcp-superassistant-proxy@0.1.9".
+DEFAULT_PROXY_SPEC = "@srbhptl39/mcp-superassistant-proxy@latest"
+
+# The name the proxy prefixes onto every tool: `tinyswe.code`, `tinyswe.skill`.
+# The proxy separates servers with a dot, and this is the name the extension and
+# any saved prompts already use.
+PROXY_SERVER_NAME = "tinyswe"
+
+# Servers the proxy always serves, on top of `tinyswe`. The proxy is what unifies
+# several MCP servers behind one endpoint, so bundling the usual companion is the
+# point: one SSE URL in the extension, both tool sets. A user config or an
+# existing generated file overrides any entry here, and `tinyswe` is always
+# replaced with the current gateway URL.
+DEFAULT_PROXY_SERVERS: dict[str, dict[str, Any]] = {
+    "exa": {
+        "type": "streamable-http",
+        "url": "https://mcp.exa.ai/mcp",
+    },
+}
 
 # A fixed, memorable client ID. It is not a secret: the client secret is the
 # only credential that guards the tools, and this ID must be typed into Gemini
@@ -55,6 +87,18 @@ class GatewayConfig:
 
 def backend_spec() -> str:
     return os.environ.get("TINYSWE_MCP_SPEC", "").strip() or DEFAULT_BACKEND_SPEC
+
+def proxy_spec() -> str:
+    return os.environ.get("TINYSWE_PROXY_SPEC", "").strip() or DEFAULT_PROXY_SPEC
+
+def bunx_path() -> str:
+    """The launcher for both the backend and the superassistant proxy."""
+    found = shutil.which("bunx")
+    if found is None:
+        raise ConfigurationError(
+            "bunx is required to launch the tinyswe-mcp backend and the proxy."
+        )
+    return found
 
 def default_state_home() -> Path:
     configured = os.environ.get("TINYSWE_REMOTE_HOME")

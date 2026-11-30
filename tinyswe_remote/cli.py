@@ -15,6 +15,9 @@ from .config import (
     CONFIG_NAME,
     DEFAULT_CLIENT_ID,
     DEFAULT_PORT,
+    DEFAULT_PROXY_HOST,
+    DEFAULT_PROXY_PORT,
+    DEFAULT_PROXY_SERVERS,
     LOOPBACK_HOST,
     ConfigurationError,
     GatewayConfig,
@@ -22,12 +25,20 @@ from .config import (
     default_state_home,
     ensure_state_outside_project,
     generate_client_secret,
+    proxy_spec,
     read_configuration,
     resolve_workspace_root,
     secure_private_directory,
     validate_hostname,
     validate_redirect_uri_pattern,
     write_configuration,
+)
+from .modes import (
+    CloudflareTunnel,
+    FrontMode,
+    Gateway,
+    Superassistant,
+    stop_process_group,
 )
 from .tui import ActivityFeed, build_view
 
@@ -195,12 +206,26 @@ def _check_tools(*, require_ctun: bool) -> Path | None:
     return _ctun_path() if require_ctun else None
 
 
-def check() -> int:
+def check(superassistant: bool = False) -> int:
+    root, source = resolve_workspace_root()
+    if superassistant:
+        # No OAuth state is involved, so there is nothing to read and no ctun.
+        _check_tools(require_ctun=False)
+        state_home = secure_private_directory(default_state_home())
+        ensure_state_outside_project(state_home, root)
+        print("Local prerequisites are ready; no network request was made.")
+        print(f"Workspace root: {root} (from {source})")
+        print(f"Backend: {backend_spec()}")
+        print(f"Proxy: {proxy_spec()}")
+        print("Servers served by the proxy: " + ", ".join(sorted(DEFAULT_PROXY_SERVERS)) + ", tinyswe")
+        print(f"Extension SSE URL: http://{DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}/sse")
+        print("Run tinyswe-remote launch --superassistant to start it.")
+        return 0
+
     state_home = default_state_home()
     config = read_configuration(state_home)
     state_home = state_home.resolve(strict=True)
     ctun = _check_tools(require_ctun=True)
-    root, source = resolve_workspace_root()
     ensure_state_outside_project(state_home, root)
     print("Configuration and local prerequisites are ready; no network request was made.")
     print(f"Workspace root: {root} (from {source})")
@@ -223,8 +248,23 @@ def _valid_port(value: int) -> int:
         raise ConfigurationError("Port must be between 1 and 65535.")
     return value
 
+def _valid_proxy_host(value: str) -> str:
+    """The proxy has no authentication, so it may only listen on loopback.
 
-def _assert_port_available(port: int) -> None:
+    A browser extension cannot send a client secret, so this mode deliberately
+    skips OAuth. Binding anything wider would publish an unauthenticated shell,
+    which is the one thing the tunnel mode exists to prevent.
+    """
+    host = value.strip()
+    if host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ConfigurationError(
+            f"The superassistant mode has no authentication, so it may only bind "
+            f"loopback; refusing --proxy-host {value!r}."
+        )
+    return host
+
+
+def _assert_port_available(port: int, purpose: str) -> None:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             # Without this, a port whose previous owner has just exited still
@@ -235,7 +275,7 @@ def _assert_port_available(port: int) -> None:
             probe.bind((LOOPBACK_HOST, port))
     except OSError as exc:
         raise ConfigurationError(
-            f"Loopback port {port} is already in use or unavailable; refusing to start ctun."
+            f"The {purpose} port {port} is already in use or unavailable."
         ) from exc
 
 
@@ -265,77 +305,20 @@ def _wait_for_gateway(
         time.sleep(0.1)
     raise ConfigurationError("Gateway did not pass its private readiness check within 30 seconds.")
 
-
-def _stop_process_group(
-    process: subprocess.Popen[bytes] | None,
+def _start_gateway(
+    state_home: Path,
+    root: Path,
+    port: int,
+    readiness_id: str,
+    event_log: Path,
+    working_directory: Path,
     *,
-    terminate_group: bool = True,
-    grace_seconds: float = 10.0,
-) -> None:
-    if process is None:
-        return
-    process_group = process.pid
-    try:
-        if terminate_group:
-            os.killpg(process_group, signal.SIGTERM)
-        else:
-            process.terminate()
-    except ProcessLookupError:
-        pass
-
-    try:
-        process.wait(timeout=grace_seconds)
-    except subprocess.TimeoutExpired:
-        pass
-
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(process_group, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    else:
-        try:
-            os.killpg(process_group, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-    try:
-        process.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        pass
-
-
-def launch(port: int, plain: bool = False) -> int:
-    port = _valid_port(port)
-    state_home = default_state_home()
-    config = read_configuration(state_home)
-    state_home = state_home.resolve(strict=True)
-    ctun = _check_tools(require_ctun=True)
-    assert ctun is not None
-    working_directory = _working_directory()
-
-    root, root_source = resolve_workspace_root()
-    ensure_state_outside_project(state_home, root)
-
-    _assert_port_available(port)
-    readiness_id = secrets.token_urlsafe(24)
-
-    # One file carries both streams: the gateway appends an entry per MCP call,
-    # and the backend appends one per tool call inside a `code` call. Truncated
-    # per launch so the view never shows a previous session's work.
-    event_log = state_home / "activity.jsonl"
-    try:
-        event_log.write_text("", encoding="utf-8")
-        os.chmod(event_log, 0o600)
-    except OSError as exc:
-        raise ConfigurationError(f"Cannot prepare the activity log at {event_log}.") from exc
-
+    authenticate: bool,
+) -> subprocess.Popen[bytes]:
     env = os.environ.copy()
     env["FASTMCP_HOME"] = str(state_home / "fastmcp")
     env["PYTHONUNBUFFERED"] = "1"
-    gateway_command = [
+    command = [
         sys.executable,
         "-P",
         "-m",
@@ -356,8 +339,78 @@ def launch(port: int, plain: bool = False) -> int:
         "--parent-pid",
         str(os.getpid()),
     ]
+    if not authenticate:
+        command.append("--no-auth")
+    process = subprocess.Popen(
+        command,
+        cwd=working_directory,
+        env=env,
+        start_new_session=True,
+    )
+    _wait_for_gateway(process, port, readiness_id)
+    return process
+
+def launch(
+    port: int,
+    plain: bool = False,
+    *,
+    superassistant: bool = False,
+    proxy_port: int = DEFAULT_PROXY_PORT,
+    proxy_host: str = DEFAULT_PROXY_HOST,
+    proxy_config: Path | None = None,
+) -> int:
+    """Run the gateway, then put the chosen front-end in front of it.
+
+    The gateway and the activity log are identical in both modes. What changes
+    is the adapter: a public OAuth tunnel, or the local SuperAssistant proxy.
+    """
+    port = _valid_port(port)
+    state_home = default_state_home()
+    working_directory = _working_directory()
+
+    root, root_source = resolve_workspace_root()
+
+    front: FrontMode
+    if superassistant:
+        # No OAuth setup is needed for a local browser extension, so the state
+        # directory is created rather than read. It still holds the activity log
+        # and the generated proxy config. The proxy is the only listener a
+        # browser reaches, so only its port is checked up front.
+        state_home = secure_private_directory(state_home)
+        ensure_state_outside_project(state_home, root)
+        proxy_host = _valid_proxy_host(proxy_host)
+        _assert_port_available(proxy_port, "proxy")
+        front = Superassistant(
+            state_home=state_home,
+            gateway_port=port,
+            proxy_port=proxy_port,
+            proxy_host=proxy_host,
+            seed=proxy_config.expanduser().resolve() if proxy_config else None,
+        )
+    else:
+        config = read_configuration(state_home)
+        state_home = state_home.resolve(strict=True)
+        ensure_state_outside_project(state_home, root)
+        ctun = _check_tools(require_ctun=True)
+        assert ctun is not None
+        front = CloudflareTunnel(ctun, config.public_hostname, port)
+
+    _assert_port_available(port, "gateway")
+    readiness_id = secrets.token_urlsafe(24)
+
+    # One file carries both streams: the gateway appends an entry per MCP call,
+    # and the backend appends one per tool call inside a `code` call. Truncated
+    # per launch so the view never shows a previous session's work.
+    event_log = state_home / "activity.jsonl"
+    try:
+        event_log.write_text("", encoding="utf-8")
+        os.chmod(event_log, 0o600)
+    except OSError as exc:
+        raise ConfigurationError(f"Cannot prepare the activity log at {event_log}.") from exc
+
+    gateway = Gateway(port=port)
+
     gateway_process: subprocess.Popen[bytes] | None = None
-    tunnel_process: subprocess.Popen[bytes] | None = None
     received_signal: int | None = None
     previous_handlers: dict[int, object] = {}
 
@@ -369,31 +422,26 @@ def launch(port: int, plain: bool = False) -> int:
         previous_handlers[signum] = signal.signal(signum, remember_signal)
 
     feed = ActivityFeed(event_log)
-    view = build_view(
-        feed, config.public_hostname, port, str(root), plain=plain
-    )
+    view = build_view(feed, front.panels(), plain=plain)
 
     try:
-        gateway_process = subprocess.Popen(
-            gateway_command,
-            cwd=working_directory,
-            env=env,
-            start_new_session=True,
+        gateway_process = _start_gateway(
+            state_home,
+            root,
+            port,
+            readiness_id,
+            event_log,
+            working_directory,
+            authenticate=front.requires_authentication,
         )
-        _wait_for_gateway(gateway_process, port, readiness_id)
         print(f"Workspace root: {root} (from {root_source}).", flush=True)
         print(f"Gateway is listening on http://{LOOPBACK_HOST}:{port}/mcp.", flush=True)
-        print(
-            f"Starting existing ctun wrapper for {config.public_hostname}:{port}.",
-            flush=True,
-        )
-        tunnel_process = subprocess.Popen(
-            [str(ctun), str(port), config.public_hostname],
-            cwd=working_directory,
-            env=env,
-            start_new_session=True,
-        )
-        view.update(tunnel="up", gateway="up")
+        for line in front.banner(gateway):
+            print(line, flush=True)
+        front.start(gateway, os.environ.copy(), working_directory)
+        front.wait_ready()
+        front.set_gateway_state("up")
+        view.update(**front.status())
         view.start()
         while True:
             if received_signal is not None:
@@ -401,19 +449,24 @@ def launch(port: int, plain: bool = False) -> int:
             gateway_status = gateway_process.poll()
             if gateway_status is not None:
                 view.stop()
-                raise ConfigurationError(f"Gateway stopped unexpectedly (exit status {gateway_status}).")
-            tunnel_status = tunnel_process.poll()
-            if tunnel_status is not None:
-                view.update(tunnel=f"exited {tunnel_status}", gateway="up")
+                raise ConfigurationError(
+                    f"Gateway stopped unexpectedly (exit status {gateway_status})."
+                )
+            failure = front.failure()
+            if failure is not None:
+                view.update(**front.status())
                 view.poll()
                 view.stop()
-                return tunnel_status
+                # The tunnel exiting on Ctrl+C is normal; the proxy exiting is not.
+                if isinstance(front, CloudflareTunnel):
+                    return 1
+                raise ConfigurationError(failure)
             view.poll()
             time.sleep(0.25)
     finally:
         view.stop()
-        _stop_process_group(tunnel_process)
-        _stop_process_group(gateway_process, terminate_group=False)
+        front.stop()
+        stop_process_group(gateway_process, terminate_group=False)
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)
 
@@ -435,20 +488,48 @@ def _build_parser():
         help="replace the client secret; any configured client must be updated",
     )
     commands.add_parser(
-        "check", help="validate configuration and local prerequisites without launching a tunnel"
+        "check",
+        help="validate configuration and local prerequisites without launching a tunnel",
+    ).add_argument(
+        "--superassistant",
+        action="store_true",
+        help="check the local proxy mode instead, which needs no OAuth configuration",
     )
     commands.add_parser(
         "credentials",
         help="print the MCP URL, client ID, and client secret a client needs",
     )
     launch_parser = commands.add_parser(
-        "launch", help="run the authenticated gateway and invoke ctun"
+        "launch",
+        help="run the gateway behind a public OAuth tunnel, or behind the local proxy",
     )
     launch_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     launch_parser.add_argument(
         "--plain",
         action="store_true",
         help="append activity lines instead of drawing the live view",
+    )
+    launch_parser.add_argument(
+        "--superassistant",
+        action="store_true",
+        help="serve the MCP SuperAssistant proxy on loopback instead of a public OAuth tunnel",
+    )
+    launch_parser.add_argument(
+        "--proxy-port",
+        type=int,
+        default=DEFAULT_PROXY_PORT,
+        help="port for the SuperAssistant SSE endpoint (default 3006)",
+    )
+    launch_parser.add_argument(
+        "--proxy-host",
+        default=DEFAULT_PROXY_HOST,
+        help="bind address for the SuperAssistant proxy (default localhost)",
+    )
+    launch_parser.add_argument(
+        "--proxy-config",
+        type=Path,
+        default=None,
+        help="existing superassistant config to import; other servers are kept",
     )
     return parser
 
@@ -459,11 +540,18 @@ def main() -> int:
         if args.command == "setup":
             return setup(rotate_secret=args.rotate_secret)
         if args.command == "check":
-            return check()
+            return check(superassistant=args.superassistant)
         if args.command == "credentials":
             return credentials()
         if args.command == "launch":
-            return launch(args.port, plain=args.plain)
+            return launch(
+                args.port,
+                plain=args.plain,
+                superassistant=args.superassistant,
+                proxy_port=args.proxy_port,
+                proxy_host=args.proxy_host,
+                proxy_config=args.proxy_config,
+            )
         raise AssertionError("unreachable command")
     except (EOFError, KeyboardInterrupt):
         # Ctrl+D or Ctrl+C at a prompt is a cancel, not a crash.

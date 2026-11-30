@@ -225,7 +225,8 @@ class PlainView:
     def stop(self) -> None:
         pass
 
-    def update(self, tunnel: str, gateway: str) -> None:
+    def update(self, **status: str) -> None:
+        # Status belongs to the header, which a plain log does not draw.
         pass
 
     def poll(self) -> None:
@@ -243,17 +244,19 @@ class PlainView:
 class RichView:
     """The live screen: fixed header, appending body."""
 
-    def __init__(self, feed: ActivityFeed, hostname: str, port: int, root: str) -> None:
+    def __init__(
+        self,
+        feed: ActivityFeed,
+        panels: list[tuple[str, str, str, str]],
+    ) -> None:
         from rich.console import Console
 
         self.feed = feed
-        self.hostname = hostname
-        self.port = port
-        self.root = root
+        # (label, value, detail, style), one per process the operator can lose:
+        # `tunnel` and `mcp` in tunnel mode, `sse` and `mcp` in proxy mode.
+        self.panels = [[label, value, detail, style] for label, value, detail, style in panels]
         self.console = Console()
         self._live: Any = None
-        self._tunnel = "starting"
-        self._gateway = "starting"
 
     def _status(self, label: str, value: str, detail: str, style: str) -> Any:
         from rich.panel import Panel
@@ -282,8 +285,10 @@ class RichView:
         # A row split, not a table: a Layout row divides the full width between
         # its children, so the header always spans the terminal.
         layout["header"].split_row(
-            self._status("tunnel", self._tunnel, self.hostname, "cyan"),
-            self._status("gateway", self._gateway, f"127.0.0.1:{self.port}", "green"),
+            *[
+                self._status(label, value, detail, style)
+                for label, value, detail, style in self.panels
+            ]
         )
 
         table = Table(
@@ -356,9 +361,11 @@ class RichView:
             self._live.stop()
             self._live = None
 
-    def update(self, tunnel: str, gateway: str) -> None:
-        self._tunnel = tunnel
-        self._gateway = gateway
+    def update(self, **status: str) -> None:
+        """Replace panel values by label, e.g. `update(gateway="up")`."""
+        for panel in self.panels:
+            if panel[0] in status:
+                panel[1] = status[panel[0]]
 
     def poll(self) -> None:
         # Reading the log is what matters; the redraw is unconditional because a
@@ -372,7 +379,10 @@ class RichView:
             self._live.update(self._layout())
 
 def build_view(
-    feed: ActivityFeed, hostname: str, port: int, root: str, *, plain: bool
+    feed: ActivityFeed,
+    panels: list[tuple[str, str, str, str]],
+    *,
+    plain: bool,
 ) -> RichView | PlainView:
     """Choose the renderer, falling back when the terminal cannot host a TUI.
 
@@ -386,7 +396,7 @@ def build_view(
 
         if not Console().is_terminal:
             return PlainView(feed)
-        return RichView(feed, hostname, port, root)
+        return RichView(feed, panels)
     except Exception:
         return PlainView(feed)
 
