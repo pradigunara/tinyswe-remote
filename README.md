@@ -604,3 +604,7 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   truncates one. The proxy drops the MCP `instructions` field, so this mode depends on `init` and
   discovery more than direct stdio does, which is where both fixes land. Reading an `AGENTS.md` now
   returns a `$agents::<path>` pointer with the text in an `<agents>` block. Pin `v0.3.3` or later.
+- `v0.3.4` pins the backend to `#v0.7.3`, which fixes `grep`'s `glob` filter: `glob: "*.ts"` matched
+  only files directly inside `path`, so a nested tree returned nothing and read as "no matches".
+  `glob` and `grep` also return `{paths, truncated}` and `{matches, truncated}` now, so a capped
+  search no longer looks complete. Pin `v0.3.4` or later.
