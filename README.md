@@ -624,3 +624,6 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
 - `v0.3.8` pins the backend to `#v0.8.2`, where an empty `glob` result carries a `hint` when a
   recursive pattern would have matched. `glob("*cards*")` is top level only, which is standard, but an
   empty result read as "this file does not exist". No semantics change. Pin `v0.3.8` or later.
+- `v0.3.9` pins the backend to `#v0.8.3`, where `grep`'s `glob` takes an array with `!` negation the
+  way `rg -g` does: `glob: ["*.ts", "!lib/*"]`. The last matching pattern wins and a list with no
+  include means "everything except". Single-string calls are unaffected. Pin `v0.3.9` or later.
