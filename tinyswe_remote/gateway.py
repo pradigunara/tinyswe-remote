@@ -103,14 +103,22 @@ def _public_base_url(config: GatewayConfig) -> str:
 
 
 def _auth_provider(config: GatewayConfig, base_url: str):
-    """The gateway is its own authorization server; there is no upstream IdP."""
-    from .auth import SharedSecretOAuthProvider
+    """GitHub OAuth in front of the tools, limited to the configured logins.
 
-    return SharedSecretOAuthProvider(
-        client_id=config.client_id,
-        client_secret=config.client_secret,
+    GitHub rather than a local secret because Google's Connected Apps platform
+    requires dynamic client registration, which a pre-registered-client server
+    cannot offer without becoming open to anyone who finds the URL. GitHub
+    supplies the authentication step, and `allowed_logins` supplies the
+    authorization step.
+    """
+    from .auth import OwnerOnlyGitHubProvider
+
+    return OwnerOnlyGitHubProvider(
+        github_client_id=config.github_client_id,
+        github_client_secret=config.github_client_secret,
         base_url=base_url,
-        allowed_redirect_uris=config.allowed_redirect_uris,
+        allowed_logins=config.allowed_logins,
+        allowed_client_redirect_uris=list(config.allowed_redirect_uris) or None,
     )
 
 

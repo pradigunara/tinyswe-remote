@@ -12,8 +12,8 @@ import time
 from pathlib import Path
 
 from .config import (
+    CALLBACK_PATH,
     CONFIG_NAME,
-    DEFAULT_CLIENT_ID,
     DEFAULT_PORT,
     DEFAULT_PROXY_HOST,
     DEFAULT_PROXY_PORT,
@@ -24,12 +24,12 @@ from .config import (
     backend_spec,
     default_state_home,
     ensure_state_outside_project,
-    generate_client_secret,
     proxy_spec,
     read_configuration,
     resolve_workspace_root,
     secure_private_directory,
     validate_hostname,
+    validate_login,
     validate_redirect_uri_pattern,
     write_configuration,
 )
@@ -87,20 +87,59 @@ def _ask(prompt: str, default: str | None = None) -> str:
     answer = input(f"{prompt}{suffix}: ").strip()
     return answer or (default or "")
 
+def _ask_secret(prompt: str, default: str | None = None) -> str:
+    """Read a secret without echoing it.
 
-def setup(rotate_secret: bool = False) -> int:
+    The GitHub client secret is issued once and cannot be read back, so echoing it
+    into a terminal is how it ends up in a scrollback buffer or a recorded
+    session. `getpass` falls back to a plain read when there is no terminal, which
+    is what keeps `printf | setup` working in tests.
+    """
+    import getpass
+
+    suffix = " [keeping the stored one]" if default else ""
+    try:
+        answer = getpass.getpass(f"{prompt}{suffix}: ").strip()
+    except (EOFError, OSError):
+        answer = ""
+    return answer or (default or "")
+
+
+def _logins(current: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Read the GitHub login allowlist.
+
+    This is the access-control list, so it cannot be blank and setup asks again
+    rather than writing a configuration that admits every GitHub account.
+    """
+    print("Which GitHub accounts may use this gateway? This is the access-control")
+    print("list: signing in to GitHub proves identity, not permission. Comma-separated.")
+    default = ",".join(current)
+    while True:
+        raw = _ask("Allowed GitHub logins", default).strip()
+        if not raw:
+            print("At least one login is required; an empty list would admit any GitHub account.")
+            continue
+        try:
+            return tuple(validate_login(part) for part in raw.split(",") if part.strip())
+        except ConfigurationError as error:
+            print(f"  {error}")
+
+def setup() -> int:
     state_home = default_state_home()
-    print("This gateway is its own OAuth authorization server. No GitHub account, no")
-    print("upstream identity provider, and no browser sign-in page are involved.")
-    print("You define the client ID and secret here, then paste them into Gemini.")
+    print("This gateway uses GitHub as its OAuth provider, so a remote client such as")
+    print("Gemini signs in with a GitHub account instead of pasting a shared secret.")
+    print()
+    print("Create a GitHub OAuth app first (Settings > Developer settings > OAuth Apps):")
+    print("  Homepage URL:              https://<your hostname>")
+    print("  Authorization callback:    https://<your hostname>/auth/callback")
+    print("GitHub shows the client ID and lets you generate a client secret.")
     print()
     print("The workspace root is not configured here. Launch exposes the directory you")
     print("run it from, or TINYSWE_MCP_ROOT when that is set.")
     print()
 
-    # An existing configuration is the default for every prompt, and its secret is
-    # reused. Generating a new secret on every run silently broke a client that was
-    # already configured: it keeps the old secret and every token request fails.
+    # An existing configuration supplies the default for every prompt, so a re-run
+    # is a correction rather than a re-entry of everything.
     existing = _existing_configuration(state_home)
 
     hostname = validate_hostname(
@@ -108,48 +147,50 @@ def setup(rotate_secret: bool = False) -> int:
              existing.public_hostname if existing else None)
     )
     print()
-    print("Dynamic client registration is disabled, so Gemini asks for these values")
-    print("under Advanced features on its custom-app screen.")
+    print(f"Set the OAuth app's callback to: https://{hostname}/auth/callback")
     print()
 
-    client_id = _ask(
-        "OAuth client ID",
-        existing.client_id if existing else DEFAULT_CLIENT_ID,
+    github_client_id = _ask(
+        "GitHub OAuth app client ID",
+        existing.github_client_id if existing else None,
     )
-    if not client_id:
-        raise ConfigurationError("OAuth client ID must not be blank.")
+    if not github_client_id:
+        raise ConfigurationError("GitHub OAuth app client ID must not be blank.")
+
+    # The secret is masked as it is typed. GitHub issues it once, and pasting it
+    # into a terminal that echoes is how it ends up in a shell history.
+    github_client_secret = _ask_secret(
+        "GitHub OAuth app client secret",
+        existing.github_client_secret if existing else None,
+    )
+    if not github_client_secret:
+        raise ConfigurationError("GitHub OAuth app client secret must not be blank.")
+
+    allowed_logins = _logins(existing.allowed_logins if existing else ())
 
     allowed_redirect_uris = _redirect_uri_patterns(
         existing.allowed_redirect_uris if existing else ()
     )
-
-    if existing is not None and not rotate_secret:
-        client_secret = existing.client_secret
-        kept_secret = True
-    else:
-        client_secret = generate_client_secret()
-        kept_secret = False
 
     state_home = secure_private_directory(state_home)
     config_path = state_home / CONFIG_NAME
 
     config = GatewayConfig(
         public_hostname=hostname,
-        client_id=client_id,
-        client_secret=client_secret,
+        github_client_id=github_client_id,
+        github_client_secret=github_client_secret,
+        allowed_logins=allowed_logins,
         allowed_redirect_uris=allowed_redirect_uris,
     )
     write_configuration(state_home, config)
     print()
     print(f"Secure configuration saved at {config_path} (mode 0600).")
-    if kept_secret:
-        print("The existing client secret was kept, so a client already configured")
-        print("against this gateway keeps working. Use --rotate-secret to replace it.")
     print()
     print("Values for the Gemini custom-app screen:")
     print(f"  MCP server URL:  {config.mcp_url}")
-    print(f"  Client ID:       {config.client_id}")
-    print(f"  Client secret:   {config.client_secret}")
+    print("  Client ID/secret: not needed; the client registers itself and you sign")
+    print("                    in with GitHub.")
+    print(f"  Allowed logins:  {', '.join(config.allowed_logins)}")
     print()
     print("Run `tinyswe-remote credentials` to print these again at any time.")
     print("Next run: tinyswe-remote check")
@@ -157,22 +198,26 @@ def setup(rotate_secret: bool = False) -> int:
 
 
 def credentials() -> int:
-    """Print the values a client needs, including the secret.
+    """Print the values a client needs.
 
-    `setup` shows the secret once, which is not enough: a client configured weeks
-    ago needs the same secret again after a reinstall or a re-configuration, and
-    the alternative is rotating it and breaking every existing client. The output
-    goes to stdout so it can be copied, and this command reads only local state.
+    There is no client secret to print any more: the client registers itself and
+    the user signs in to GitHub. What a client needs is the URL, and what the
+    owner needs is the callback to configure in the GitHub OAuth app and the list
+    of accounts that will be let in. The GitHub app secret is deliberately not
+    printed; it can be regenerated in GitHub and never has to be typed into a
+    client.
     """
     state_home = default_state_home()
     config = read_configuration(state_home)
     print(f"MCP server URL:  {config.mcp_url}")
-    print(f"Client ID:       {config.client_id}")
-    print(f"Client secret:   {config.client_secret}")
+    print("Client ID/secret: not needed; the client registers itself.")
+    print(f"GitHub OAuth app client ID: {config.github_client_id}")
+    print(f"GitHub callback URL:        {config.callback_url}")
+    print("Allowed GitHub logins: " + ", ".join(config.allowed_logins))
     if config.allowed_redirect_uris:
         print("Allowed redirect URIs: " + ", ".join(config.allowed_redirect_uris))
     else:
-        print("Allowed redirect URIs: any")
+        print("Allowed redirect URIs: any (registered clients may use their own)")
     return 0
 
 
@@ -207,33 +252,48 @@ def _check_tools(*, require_ctun: bool) -> Path | None:
 
 
 def _online_check(config: GatewayConfig) -> int:
-    """Probe the live public endpoint, layer by layer.
+    """Probe the live public endpoint along the path a real client walks.
 
-    `check` alone makes no network request, so it cannot tell "the configuration
-    is right" from "the client can actually connect". This walks the same path a
-    remote client walks and names the first layer that fails: the tunnel, the
-    metadata, the token endpoint, or the secret.
+    `check` makes no network request, so it cannot tell "the configuration is
+    right" from "a client can actually connect". This walks the same path Gemini
+    walks and names the first layer that fails.
 
-    The secret is proven rather than assumed. A full authorize and token
-    exchange with the stored secret is the only way to tell a correct
-    configuration from a client that was pasted a secret from an earlier
-    `setup`, which is the failure that looks most like a broken connection.
+    The assertion that matters most is `registration_endpoint`. Google's Connected
+    Apps platform lists it as mandatory and relies on Dynamic Client Registration,
+    and its absence was the reason a client could not connect at all: no amount of
+    correct credentials substitutes for it.
+
+    The flow stops at the GitHub sign-in, because that needs a browser and an
+    account. Everything before it is checked, including a real registration and
+    the redirect to GitHub, so a failure here is always a gateway problem rather
+    than an account problem.
 
     A User-Agent is set explicitly because Cloudflare's bot protection answers
     `403 error code: 1010` to a bare Python client, which would be read as a
     gateway failure.
     """
-    import base64
-    import hashlib
     import json
     import secrets as random_secrets
     import urllib.error
     import urllib.parse
     import urllib.request
 
-    base = config.public_base_url
-    agent = "tinyswe-remote/0.3.12"
+    # The same override the gateway itself honours, so a loopback gateway can be
+    # checked without a tunnel. Probing a different URL than the gateway advertises
+    # would report a failure that is an artefact of the check.
+    from .gateway import _public_base_url
+
+    base = _public_base_url(config)
+    agent = "tinyswe-remote/0.4.0"
     failures: list[str] = []
+
+    # `/authorize` answers with a 302, which is where the interesting location
+    # header lives. Following it would leave the gateway and prove nothing.
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
 
     def call(
         url: str,
@@ -247,17 +307,17 @@ def _online_check(config: GatewayConfig) -> int:
                 return response.status, response.read().decode("utf-8", "replace"), dict(response.headers)
         except urllib.error.HTTPError as error:
             return error.code, error.read().decode("utf-8", "replace"), dict(error.headers)
+        except urllib.error.URLError as error:
+            # A DNS failure or a refused connection is a layer failure, not a crash.
+            # Reported as status 0 so the first check says the gateway is
+            # unreachable instead of the command dying with a traceback.
+            return 0, str(error.reason), {}
 
-    # `/authorize` answers with a 302 to the client's callback, which is where the
-    # code lives. Following it would fetch the client's page instead and lose the
-    # header, so redirects are surfaced as errors and read like any other status.
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
+    def header(headers: dict[str, str], name: str) -> str:
+        lowered = {key.lower(): value for key, value in headers.items()}
+        return lowered.get(name.lower(), "")
 
-    opener = urllib.request.build_opener(_NoRedirect)
-
-    def report(label: str, ok: bool, detail: str) -> None:
+    def report(label: str, ok: bool, detail: str = "") -> None:
         print(f"  {'ok  ' if ok else 'FAIL'} {label}" + (f"  {detail}" if detail else ""))
         if not ok:
             failures.append(label)
@@ -266,11 +326,12 @@ def _online_check(config: GatewayConfig) -> int:
 
     status, body, _ = call(f"{base}/.well-known/oauth-authorization-server")
     if status != 200:
-        report(
-            "gateway is reachable",
-            False,
-            f"HTTP {status}. Is `launch` running? A 530 or 1033 here means the tunnel is not connected.",
+        detail = (
+            f"HTTP {status}. Is `launch` running? A 530 or 1033 here means the tunnel is not connected."
+            if status
+            else f"{body}. Check the hostname and that DNS resolves."
         )
+        report("gateway is reachable", False, detail)
         print("\nThe gateway is not reachable, so nothing else can be checked.")
         return 1
     report("gateway is reachable", True, f"HTTP {status}")
@@ -280,19 +341,22 @@ def _online_check(config: GatewayConfig) -> int:
     except ValueError:
         report("authorization metadata is JSON", False, body[:120])
         return 1
+
     issuer = str(metadata.get("issuer", "")).rstrip("/")
     report(
         "issuer matches the configured hostname",
         issuer == base.rstrip("/"),
         f"{issuer!r} (expected {base.rstrip('/')!r})",
     )
+    report("response_types_supported contains code", "code" in (metadata.get("response_types_supported") or []))
+    report("PKCE S256 is advertised", "S256" in (metadata.get("code_challenge_methods_supported") or []))
+    # The field whose absence stopped Gemini from connecting at all.
+    registration = str(metadata.get("registration_endpoint") or "")
     report(
-        "dynamic registration is off, so the client asks for credentials",
-        "registration_endpoint" not in metadata,
-        "" if "registration_endpoint" not in metadata else "a registration endpoint is advertised",
+        "registration_endpoint is advertised (required by Gemini)",
+        bool(registration),
+        registration or "missing; Gemini cannot register a client without it",
     )
-    methods = metadata.get("token_endpoint_auth_methods_supported") or []
-    report("token endpoint advertises the client secret methods", bool(methods), ", ".join(map(str, methods)))
 
     status, body, _ = call(f"{base}/.well-known/oauth-protected-resource/mcp")
     report("protected-resource metadata is served", status == 200, f"HTTP {status}")
@@ -301,28 +365,56 @@ def _online_check(config: GatewayConfig) -> int:
             resource = str(json.loads(body).get("resource", "")).rstrip("/")
         except ValueError:
             resource = ""
-        report("it names the MCP endpoint", resource == config.mcp_url.rstrip("/"), f"{resource!r}")
+        # Compared against `base`, not `config.mcp_url`: the override may carry a
+        # port that the stored hostname does not, and the gateway advertises `base`.
+        report("it names the MCP endpoint", resource == f"{base}/mcp", f"{resource!r}")
 
     status, _, headers = call(
         f"{base}/mcp",
         data=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
         headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
     )
-    challenge = {name.lower(): value for name, value in headers.items()}.get("www-authenticate", "")
+    challenge = header(headers, "www-authenticate")
     report("an unauthenticated MCP call is refused", status == 401, f"HTTP {status}")
     report("it points at the protected-resource metadata", "resource_metadata=" in challenge, challenge[:90])
 
-    # The full exchange, with the secret this machine stores. If this passes, the
-    # configuration is correct and the remaining problem is on the client side.
-    verifier = random_secrets.token_urlsafe(48)
-    challenge_value = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    # Register a client exactly as a client would. This is the step that was
+    # impossible before, so it is tested rather than assumed.
     redirect = "https://gemini.google.com/oauth"
+    registration_body = json.dumps(
+        {
+            "client_name": "tinyswe-remote check",
+            "redirect_uris": [redirect],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }
+    ).encode()
+    status, body, _ = call(
+        registration or f"{base}/register",
+        data=registration_body,
+        headers={"Content-Type": "application/json"},
+    )
+    registered = {}
+    try:
+        registered = json.loads(body)
+    except ValueError:
+        registered = {}
+    client_id = str(registered.get("client_id") or "")
+    report("a client can register itself", status in (200, 201) and bool(client_id), f"HTTP {status} {body[:120]}")
 
-    def issue_code() -> str:
+    if client_id:
+        import base64
+        import hashlib
+        import http.cookiejar
+        import re
+
+        verifier = random_secrets.token_urlsafe(48)
+        challenge_value = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         query = urllib.parse.urlencode(
             {
                 "response_type": "code",
-                "client_id": config.client_id,
+                "client_id": client_id,
                 "redirect_uri": redirect,
                 "state": random_secrets.token_urlsafe(8),
                 "code_challenge": challenge_value,
@@ -330,63 +422,64 @@ def _online_check(config: GatewayConfig) -> int:
             }
         )
         status, _, headers = call(f"{base}/authorize?{query}")
-        location = {name.lower(): value for name, value in headers.items()}.get("location", "")
-        code = urllib.parse.parse_qs(urllib.parse.urlparse(location).query).get("code", [""])[0]
-        report("a code is issued without a sign-in page", bool(code), f"HTTP {status}")
-        return code
+        location = header(headers, "location")
 
-    def exchange(headers: dict[str, str], extra: dict[str, str]) -> tuple[int, str]:
-        # A fresh code each time: codes are single-use, so a second exchange with
-        # the same one fails as `invalid_grant` and would look like a secret bug.
-        fields = {
-            "grant_type": "authorization_code",
-            "code": issue_code(),
-            "redirect_uri": redirect,
-            "code_verifier": verifier,
-            **extra,
-        }
-        return call(
-            f"{base}/token",
-            data=urllib.parse.urlencode(fields).encode(),
-            headers={"Content-Type": "application/x-www-form-urlencoded", **headers},
-        )[:2]
+        # `/authorize` normally answers with a redirect to the consent page, and the
+        # GitHub redirect only appears after approving it. Approving is scripted
+        # here because the consent page's cookie binding is part of what has to
+        # work: a browser that approves and then reaches GitHub is the real proof.
+        if status == 302 and "/consent" in location:
+            jar = http.cookiejar.CookieJar()
+            browser = urllib.request.build_opener(
+                _NoRedirect, urllib.request.HTTPCookieProcessor(jar)
+            )
 
-    basic = base64.b64encode(f"{config.client_id}:{config.client_secret}".encode()).decode()
-    form_status, form_body = exchange({}, {"client_id": config.client_id, "client_secret": config.client_secret})
-    report("the stored secret works with client_secret_post", form_status == 200, f"HTTP {form_status} {form_body[:100]}")
-    basic_status, basic_body = exchange({"Authorization": f"Basic {basic}"}, {})
-    report("and with client_secret_basic", basic_status == 200, f"HTTP {basic_status} {basic_body[:100]}")
+            def visit(url: str, data: bytes | None = None):
+                request = urllib.request.Request(
+                    url,
+                    data=data,
+                    headers={"User-Agent": agent},
+                )
+                try:
+                    with browser.open(request, timeout=20) as response:
+                        return response.status, response.read().decode("utf-8", "replace"), dict(response.headers)
+                except urllib.error.HTTPError as error:
+                    return error.code, error.read().decode("utf-8", "replace"), dict(error.headers)
+                except urllib.error.URLError as error:
+                    return 0, str(error.reason), {}
 
-    token = ""
-    for candidate in (form_body, basic_body):
-        try:
-            token = json.loads(candidate).get("access_token", "")
-        except ValueError:
-            continue
-        if token:
-            break
-    if token:
-        status, _, _ = call(
-            f"{base}/mcp",
-            data=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}',
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": f"Bearer {token}",
-            },
+            consent_status, page, _ = visit(location)
+            fields = dict(
+                re.findall(r'name="(txn_id|csrf_token)" value="([^"]*)"', page)
+            )
+            if consent_status == 200 and "csrf_token" in fields:
+                form = urllib.parse.urlencode({**fields, "submit": "true", "action": "approve"}).encode()
+                status, _, headers = visit(f"{base}/consent", data=form)
+                location = header(headers, "location")
+
+        report(
+            "authorize reaches the GitHub sign-in",
+            "github.com/login/oauth/authorize" in location,
+            f"HTTP {status} {location[:100]}",
         )
-        report("the issued token is accepted by the MCP endpoint", status == 200, f"HTTP {status}")
+        expected_callback = f"{base}{CALLBACK_PATH}"
+        report(
+            "the GitHub redirect carries the configured callback",
+            urllib.parse.quote(expected_callback, safe="") in location,
+            expected_callback,
+        )
 
     if failures:
         print("\nFailed layers: " + ", ".join(failures))
-        print("A failure above the token endpoint is the gateway; at the token endpoint it is the")
-        print("stored secret or the client's auth method; below it, the client is sending something")
-        print("different from `tinyswe-remote credentials`.")
+        print("Everything above the sign-in is checked here, so a failure is a gateway or")
+        print("GitHub OAuth app problem, not a client problem. The usual causes are a")
+        print("callback URL in the GitHub app that does not match, or a wrong client ID.")
         return 1
-    print("\nEvery layer works. If a client still cannot connect, it is sending a different")
-    print("client ID or secret than `tinyswe-remote credentials` prints.")
-    return 0
 
+    print("\nEvery layer before the GitHub sign-in works. Open the MCP URL in the client and")
+    print(f"sign in as one of: {', '.join(config.allowed_logins)}.")
+    print("A sign-in by any other account is refused at the token check, by design.")
+    return 0
 
 def check(superassistant: bool = False, online: bool = False) -> int:
     root, source = resolve_workspace_root()
@@ -411,13 +504,13 @@ def check(superassistant: bool = False, online: bool = False) -> int:
     ensure_state_outside_project(state_home, root)
     print("Configuration and local prerequisites are ready; no network request was made.")
     print(f"Workspace root: {root} (from {source})")
-    print(f"OAuth client ID: {config.client_id}")
-    print(f"Client secret: stored in {state_home / CONFIG_NAME} (mode 0600)")
-    print("  print it with: tinyswe-remote credentials")
+    print(f"GitHub OAuth app client ID: {config.github_client_id}")
+    print(f"GitHub callback URL:        {config.callback_url}")
+    print(f"Allowed GitHub logins:      {', '.join(config.allowed_logins)}")
     if config.allowed_redirect_uris:
         print("Allowed redirect URIs: " + ", ".join(config.allowed_redirect_uris))
     else:
-        print("Allowed redirect URIs: any (unrestricted; see README to pin one)")
+        print("Allowed redirect URIs: any (registered clients may use their own)")
     print(f"Backend: {backend_spec()}")
     print(f"Protected MCP URL: {config.mcp_url}")
     print(f"Tunnel wrapper: {ctun}")
@@ -425,7 +518,7 @@ def check(superassistant: bool = False, online: bool = False) -> int:
         print()
         return _online_check(config)
     print("Run tinyswe-remote launch to start the gateway and invoke ctun.")
-    print("Add --online to also probe the public endpoint and prove the stored secret works.")
+    print("Add --online to also check the public endpoint, registration, and the GitHub redirect.")
     return 0
 
 
@@ -691,13 +784,8 @@ def _build_parser():
         description="Configure and run the local tinyswe-mcp OAuth gateway.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    setup_parser = commands.add_parser(
-        "setup", help="generate the OAuth client credentials and write the configuration"
-    )
-    setup_parser.add_argument(
-        "--rotate-secret",
-        action="store_true",
-        help="replace the client secret; any configured client must be updated",
+    commands.add_parser(
+        "setup", help="write the GitHub OAuth app credentials and the login allowlist"
     )
     check_parser = commands.add_parser(
         "check",
@@ -761,7 +849,7 @@ def main() -> int:
     args = _build_parser().parse_args()
     try:
         if args.command == "setup":
-            return setup(rotate_secret=args.rotate_secret)
+            return setup()
         if args.command == "check":
             return check(superassistant=args.superassistant, online=args.online)
         if args.command == "credentials":

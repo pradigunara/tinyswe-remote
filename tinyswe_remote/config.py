@@ -45,10 +45,14 @@ DEFAULT_PROXY_SERVERS: dict[str, dict[str, Any]] = {
     },
 }
 
-# A fixed, memorable client ID. It is not a secret: the client secret is the
-# only credential that guards the tools, and this ID must be typed into Gemini
-# by hand.
-DEFAULT_CLIENT_ID = "tinyswe-remote"
+# The callback path the GitHub OAuth app is configured with. FastMCP's default,
+# spelled out here because it is a value the user has to type into GitHub and a
+# mismatch there fails only after the sign-in.
+CALLBACK_PATH = "/auth/callback"
+
+# GitHub logins are case-insensitive, so they are stored lowercased and compared
+# the same way. The charset is GitHub's own rule for usernames.
+LOGIN = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$")
 
 # The backend is a published, pinned build of tinyswe-mcp. Pinning matters here:
 # `bunx github:...` re-resolves when the specifier changes, so an unpinned spec
@@ -69,8 +73,9 @@ class ConfigurationError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class GatewayConfig:
     public_hostname: str
-    client_id: str
-    client_secret: str
+    github_client_id: str
+    github_client_secret: str
+    allowed_logins: tuple[str, ...] = ()
     allowed_redirect_uris: tuple[str, ...] = ()
 
     @property
@@ -84,6 +89,11 @@ class GatewayConfig:
     @property
     def mcp_url(self) -> str:
         return f"{self.public_base_url}/mcp"
+
+    @property
+    def callback_url(self) -> str:
+        """The one value the GitHub OAuth app must be configured with."""
+        return f"{self.public_base_url}{CALLBACK_PATH}"
 
 def backend_spec() -> str:
     return os.environ.get("TINYSWE_MCP_SPEC", "").strip() or DEFAULT_BACKEND_SPEC
@@ -110,8 +120,16 @@ def default_state_home() -> Path:
     return Path(os.path.abspath(data_home / "tinyswe-remote"))
 
 def generate_client_secret() -> str:
-    """A 256-bit URL-safe secret. The only credential protecting the tools."""
+    """A 256-bit URL-safe secret, for a GitHub OAuth app when one is generated."""
     return secrets.token_urlsafe(32)
+
+
+def validate_login(value: str) -> str:
+    """A GitHub login, lowercased. This is the whole access-control list."""
+    candidate = value.strip().lower()
+    if not LOGIN.match(candidate):
+        raise ConfigurationError(f"Not a usable GitHub login: {value!r}")
+    return candidate
 
 def secure_private_directory(path: Path) -> Path:
     path = Path(os.path.abspath(path.expanduser()))
@@ -284,10 +302,19 @@ def read_configuration(state_home: Path) -> GatewayConfig:
     values = _read_json(state_home / CONFIG_NAME)
     expected = {
         "public_hostname",
-        "client_id",
-        "client_secret",
+        "github_client_id",
+        "github_client_secret",
+        "allowed_logins",
         "allowed_redirect_uris",
     }
+    # A file written before GitHub OAuth carries `client_id` and `client_secret`.
+    # Reading it as anything other than "set this up again" would run a gateway
+    # whose credentials belong to a flow that no longer exists.
+    if "client_id" in values or "client_secret" in values:
+        raise ConfigurationError(
+            f"This configuration predates GitHub OAuth at {state_home / CONFIG_NAME}; "
+            "run `tinyswe-remote setup` to switch."
+        )
     # `workspace_root` was stored in an earlier release. It is now a launch-time
     # fact, so an old file that still carries it is read rather than rejected.
     if set(values) - {"workspace_root"} != expected:
@@ -304,12 +331,20 @@ def read_configuration(state_home: Path) -> GatewayConfig:
         raise ConfigurationError("Public hostname is missing.")
     public_hostname = validate_hostname(hostname_value)
 
-    client_id = values.get("client_id")
-    client_secret = values.get("client_secret")
-    if not isinstance(client_id, str) or not client_id.strip():
-        raise ConfigurationError("OAuth client ID is missing.")
-    if not isinstance(client_secret, str) or not client_secret.strip():
-        raise ConfigurationError("OAuth client secret is missing.")
+    github_client_id = values.get("github_client_id")
+    github_client_secret = values.get("github_client_secret")
+    if not isinstance(github_client_id, str) or not github_client_id.strip():
+        raise ConfigurationError("GitHub OAuth app client ID is missing.")
+    if not isinstance(github_client_secret, str) or not github_client_secret.strip():
+        raise ConfigurationError("GitHub OAuth app client secret is missing.")
+
+    raw_logins = values.get("allowed_logins")
+    if not isinstance(raw_logins, list) or not all(isinstance(login, str) for login in raw_logins):
+        raise ConfigurationError("allowed_logins must be a list of GitHub logins.")
+    allowed_logins = tuple(validate_login(login) for login in raw_logins)
+    if not allowed_logins:
+        # An empty list would mean "any GitHub account", which is a public shell.
+        raise ConfigurationError("allowed_logins is empty; at least one GitHub login is required.")
 
     raw_patterns = values.get("allowed_redirect_uris")
     if not isinstance(raw_patterns, list) or not all(
@@ -322,8 +357,9 @@ def read_configuration(state_home: Path) -> GatewayConfig:
 
     return GatewayConfig(
         public_hostname=public_hostname,
-        client_id=client_id,
-        client_secret=client_secret,
+        github_client_id=github_client_id,
+        github_client_secret=github_client_secret,
+        allowed_logins=allowed_logins,
         allowed_redirect_uris=allowed_redirect_uris,
     )
 
@@ -334,8 +370,9 @@ def write_configuration(state_home: Path, config: GatewayConfig) -> Path:
     temporary = state_home / f".{CONFIG_NAME}.{secrets.token_hex(8)}.tmp"
     payload = {
         "public_hostname": config.public_hostname,
-        "client_id": config.client_id,
-        "client_secret": config.client_secret,
+        "github_client_id": config.github_client_id,
+        "github_client_secret": config.github_client_secret,
+        "allowed_logins": list(config.allowed_logins),
         "allowed_redirect_uris": list(config.allowed_redirect_uris),
     }
     descriptor = os.open(

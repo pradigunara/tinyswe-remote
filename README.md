@@ -7,33 +7,32 @@ runs it behind an HTTP MCP endpoint and puts one of two things in front of it:
 
 | Mode | Front-end | For |
 | --- | --- | --- |
-| `launch` | `ctun` tunnel at your hostname, with its own OAuth 2.1 server | a remote web client such as Gemini |
+| `launch` | `ctun` tunnel at your hostname, with GitHub OAuth in front | a remote web client such as Gemini |
 | `launch --superassistant` | the MCP SuperAssistant proxy on `localhost:3006/sse` | the MCP SuperAssistant browser extension |
 
 Both modes run the same gateway and the same live view, so the tool calls look the same either way.
 
 The structure is copied from [serena-remote](../serena-remote). The differences are the backend
 (`bunx github:pradigunara/tinyswe-mcp#<tag>` instead of `uvx serena start-mcp-server`) and the
-authorization server: this gateway is its own, with one client whose id and secret you generate. There
-is no GitHub app, no Google project, and no third-party sign-in.
+authorization layer: this gateway signs users in through GitHub and admits only the accounts on a
+login allowlist.
 
 ## Read this first
 
-**This exposes a shell on your machine to whoever holds the client secret.**
+**This exposes a shell on your machine to any GitHub account you allow.**
 
 `TINYSWE_MCP_ROOT` confines the file tools (`readFile`, `writeFile`, `grep`, `glob`), and that
 containment holds. It does **not** confine the `code` tool, which is a worker with working
 `import("node:child_process")` and `import("node:fs")`. A caller who gets through can run any command
 as your user, anywhere.
 
-There is no per-user identity here. The secret is the only credential, so anyone who learns it has
-full access, and there is no allowlist to fall back on. That is the trade you make for having no
-external identity provider. If it is not acceptable, run this gateway inside a container with only the
-project directory bind-mounted, and launch from the mount path. That is the only measure here that
-constrains a determined caller.
+The GitHub login is the only identity, and `allowed_logins` is the whole access-control list. It is
+checked on every request rather than only at sign-in, so removing a login revokes access immediately.
+Keep it short and keep it current: any account on it has full access.
 
-If you would rather have an identity check, use GitHub or Google as the upstream provider instead
-(`OAuthProxy` plus a token verifier). That path costs one console visit and one browser sign-in.
+If you want a hard boundary rather than an identity check, run this gateway inside a container with
+only the project directory bind-mounted, and launch from the mount path. That is the only measure
+here that constrains a determined caller.
 
 ## Prerequisites
 
@@ -42,7 +41,8 @@ If you would rather have an identity check, use GitHub or Google as the upstream
   published MCP SuperAssistant proxy.
 - For the tunnel mode: `ctun` and `cloudflared` on `PATH`. A source checkout can also use `../ctun` as
   a fallback.
-- A hostname you control, for the tunnel mode only.
+- A hostname you control, and a GitHub OAuth app, for the tunnel mode only. The app's callback must be
+  `https://<your hostname>/auth/callback`.
 
 The gateway pins FastMCP 4.1.0 in `pyproject.toml` and `uv.lock`. The backend spec is pinned in
 `tinyswe_remote/config.py` (`DEFAULT_BACKEND_SPEC`); override it with `TINYSWE_MCP_SPEC`. The
@@ -90,6 +90,15 @@ uv tool install .
 Skip this section if you only want the [MCP SuperAssistant mode](#3-or-mcp-superassistant-mode): that
 mode needs no hostname and no credentials.
 
+Create a GitHub OAuth app first, at **Settings → Developer settings → OAuth Apps → New OAuth App**:
+
+| GitHub field | Value |
+| --- | --- |
+| Homepage URL | `https://<your hostname>` |
+| Authorization callback URL | `https://<your hostname>/auth/callback` |
+
+GitHub shows the client ID and lets you generate one client secret. Then:
+
 ```sh
 tinyswe-remote setup
 tinyswe-remote check
@@ -98,22 +107,25 @@ tinyswe-remote check
 `setup` asks for:
 
 - the public hostname, for example `mcp.example.com`;
-- an OAuth client ID, default `tinyswe-remote` (not a secret; you type it into Gemini);
-- optional redirect URI restrictions (blank is the normal first-run answer);
-- then it generates a 256-bit client secret.
+- the GitHub OAuth app client ID and client secret (the secret is not echoed);
+- the GitHub logins allowed to use the gateway, comma-separated;
+- optional redirect URI restrictions (blank is the normal first-run answer).
+
+The login list is the access-control list, not a convenience. Signing in to GitHub proves identity;
+it does not prove permission, because every GitHub account in the world can complete that flow. Setup
+refuses to write an empty list, and `read_configuration` refuses to load one.
 
 It does **not** ask for a workspace root. That is a launch-time fact, described below.
 
-It prints the three values to paste into Gemini, and writes them to
-`$XDG_DATA_HOME/tinyswe-remote` (or `~/.local/share/tinyswe-remote`), directory mode `0700`, file
-mode `0600`. Override the location with `TINYSWE_REMOTE_HOME`. Setup refuses a state directory inside
-this project or inside any Git worktree.
+It writes the configuration to `$XDG_DATA_HOME/tinyswe-remote` (or `~/.local/share/tinyswe-remote`),
+directory mode `0700`, file mode `0600`. Override the location with `TINYSWE_REMOTE_HOME`. Setup
+refuses a state directory inside this project or inside any Git worktree.
 
-**Re-running `setup` keeps the existing client secret.** Every prompt defaults to the current value,
-so pressing Enter through it changes nothing. That matters because the remote side stores the secret
-you pasted once, and a new secret silently breaks it: the client keeps sending the old one and every
-token request fails. Use `setup --rotate-secret` when you actually want a new secret, and expect to
-update every configured client afterwards.
+**Re-running `setup` keeps every stored value.** Each prompt defaults to the current one, so pressing
+Enter through it changes nothing.
+
+A configuration written before GitHub OAuth is refused with "predates GitHub OAuth", not half-read.
+Run `setup` again to switch.
 
 ### Printing the credentials again
 
@@ -121,12 +133,23 @@ update every configured client afterwards.
 tinyswe-remote credentials
 ```
 
-Prints the MCP URL, client ID, and current client secret. `setup` shows them once, which is not
-enough: after a reinstall, or when a client needs re-configuring, the alternative would be rotating
-the secret and breaking everything that already works. The output goes to stdout so it can be copied.
+Prints the MCP URL, the GitHub app client ID, the callback URL to register in GitHub, and the allowed
+logins. There is no client secret to print: the client registers itself and you sign in with GitHub.
+The GitHub app secret is deliberately not printed, because no client needs it and it can be
+regenerated in GitHub.
 
-`check` validates the configuration and the required commands. It does not open a tunnel and does not
-print the secret.
+`check` validates the configuration and the required commands. It does not open a tunnel.
+
+`check --online` also probes the live endpoint along the path a real client walks, and is the first
+thing to run when a client will not connect:
+
+```sh
+tinyswe-remote check --online
+```
+
+It checks reachability, the issuer, PKCE, `registration_endpoint`, the protected-resource metadata,
+the 401 challenge, a real dynamic registration, and that `/authorize` sends the browser to a sign-in.
+It stops at the GitHub sign-in, because that needs a browser and an account.
 
 ## 2. Launch
 
@@ -353,32 +376,39 @@ The backend gets `TINYSWE_MCP_TIMEOUT=600` and `TINYSWE_MCP_MAX_TIMEOUT=900` in 
 
 ## 4. Configure Gemini web
 
-Gemini web asks for OAuth credentials only when the server does not support dynamic client
-registration. This gateway disables it, so the fields appear under **Advanced features**.
+Add a custom app pointing at the MCP URL. Nothing else is needed: the client registers itself and you
+sign in with GitHub.
 
 | Gemini field | Value |
 | --- | --- |
 | MCP server URL | `https://<your hostname>/mcp` |
-| OAuth client ID | `tinyswe-remote` (or whatever you chose) |
-| OAuth client secret | the generated secret from `setup` |
 
-There is no sign-in page. Gemini calls `/authorize`, the gateway issues a code at once, and Gemini
-exchanges it at `/token` with the secret. The first tool call happens a second or two later.
+Gemini reads the metadata, registers a client through `/register`, opens `/authorize`, shows the
+gateway's consent page, then sends you to GitHub to sign in. Sign in as one of the accounts in
+`allowed_logins`. Any other account completes the sign-in and is then refused at the token check.
+
+If Gemini shows credential fields under **Advanced features**, its discovery did not reach
+`registration_endpoint`; run `check --online` and look at that line first.
 
 ## How the pieces fit
 
 ```text
-Gemini web ──OAuth 2.1 (discovery, PKCE, client secret)──> ctun ──> gateway ──stdio──> bunx tinyswe-mcp
-                                                                       │
+Gemini web ──OAuth 2.1 (discovery, DCR, PKCE)──> ctun ──> gateway ──> GitHub (sign-in)
+                                                              │
+                                                              └──stdio──> bunx tinyswe-mcp
+
 browser extension ──SSE (no auth, loopback)──> superassistant proxy ───┘  (+ exa, direct)
 ```
 
-The gateway is the authorization server and the resource server in one process. It serves:
+The gateway is both the authorization server and the resource server, proxying identity to GitHub. It
+serves:
 
-- `/.well-known/oauth-authorization-server`, with no `registration_endpoint`;
+- `/.well-known/oauth-authorization-server`, including `registration_endpoint`;
 - `/.well-known/oauth-protected-resource/mcp`;
-- `/authorize`, which issues a code immediately;
-- `/token`, which requires the client secret;
+- `/register`, dynamic client registration (RFC 7591);
+- `/authorize`, which redirects to GitHub after the consent page;
+- `/auth/callback`, the GitHub redirect target, configured in the GitHub OAuth app;
+- `/token`, which validates the GitHub token;
 - `/mcp`, which requires a bearer token, or no token at all in `--superassistant` mode;
 - `/_tinyswe-remote-ready/<id>`, a per-process readiness probe used by `launch`.
 
@@ -386,7 +416,7 @@ The two front-ends are adapters over one interface in `tinyswe_remote/modes.py`:
 
 | Class | Exposes | Authentication |
 | --- | --- | --- |
-| `CloudflareTunnel` | the gateway at your hostname via `ctun` | OAuth, mandatory |
+| `CloudflareTunnel` | the gateway at your hostname via `ctun` | GitHub OAuth, mandatory |
 | `Superassistant` | the gateway on loopback via the proxy | none, loopback only |
 
 `launch` is the facade: it starts the gateway, asks the adapter for its header panels, waits for
@@ -409,11 +439,25 @@ offset and needs no protocol of its own.
 The gateway's own middleware uses FastMCP's `on_call_tool` hook. It is installed only when a viewer is
 attached, and it swallows its own write failures, because telemetry must never fail a tool call.
 
-### Why dynamic registration is off
+### Why dynamic registration is on, and why GitHub
 
-Gemini only offers its credential fields when the server does not advertise a registration endpoint.
-Turning registration off is what lets a client id and secret you defined be used at all. It also
-removes a self-registration path that a public endpoint would otherwise expose.
+This gateway used to disable dynamic client registration on purpose, so that a client would ask for a
+client id and secret you generated locally. That was wrong for Gemini, and it was the reason a
+connection could never complete.
+
+Google's Connected Apps platform requires the opposite. Its MCP OAuth guide lists
+`registration_endpoint` among the mandatory metadata fields and states that it relies on Dynamic
+Client Registration (RFC 7591). A server without it cannot be connected to at all, whatever the user
+types into the credential fields.
+
+Enabling registration on a server whose `/authorize` issued a code immediately would have been worse
+than the bug: anything that reached the URL could register and connect, with no authentication step
+whatsoever. So the authentication step comes from GitHub, which also supplies a real identity to log
+and to allowlist.
+
+The allowlist is enforced in `load_access_token` on every request rather than only at sign-in. A token
+issued before a login was removed from the list stops working on its next call, instead of living out
+its lifetime.
 
 ### Why the backend client is pinned to `mode="legacy"`
 
@@ -434,26 +478,24 @@ Start here:
 tinyswe-remote check --online
 ```
 
-It probes the live public endpoint layer by layer and names the first one that fails: the tunnel, the
-authorization metadata, the protected-resource metadata, the `/authorize` code, the token exchange
-with the secret this machine stores, and an authenticated `initialize`. Both client auth methods are
-exercised, so a mismatch between what the client sends and what the gateway accepts shows up as one
-failing line rather than a vague refusal.
+It probes the live public endpoint along the path a real client walks and names the first layer that
+fails: reachability, the issuer, PKCE, `registration_endpoint`, the protected-resource metadata, the
+401 challenge, a real dynamic registration, and the redirect to a sign-in.
 
 ```
   ok   gateway is reachable  HTTP 200
-  ok   the stored secret works with client_secret_post  HTTP 200
-  ok   and with client_secret_basic  HTTP 200
-  ok   the issued token is accepted by the MCP endpoint  HTTP 200
+  ok   registration_endpoint is advertised (required by Gemini)
+  ok   a client can register itself  HTTP 201
+  ok   authorize sends the browser to a sign-in  HTTP 302 https://github.com/login/oauth/authorize
 ```
 
 It sets a `User-Agent` because Cloudflare's bot protection answers `403 error code: 1010` to a bare
-Python client, which would be read as a gateway failure. When every line passes, the configuration and
-the gateway are correct and the remaining problem is the values pasted into the client.
+Python client, which would be read as a gateway failure. Everything above the sign-in is checked, so a
+failure here is a gateway or GitHub-app problem, never a client problem.
 
 The checks below explain each layer if you would rather test by hand.
 
-Work through these in order. The first two account for most cases, and both are silent.
+Work through these in order. The first three account for most cases, and all are silent.
 
 **1. Is anything running?** `launch` must be up. Nothing listening means the tunnel has no origin:
 
@@ -464,19 +506,14 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<hostname>/.well-known/oauth-pr
 `200` means the gateway is reachable. `502` or `1033` means Cloudflare found no tunnel connected, so
 `launch` is not running, or it is running for a different hostname.
 
-**2. Does the hostname in the client match the configuration?**
+**2. Does the GitHub app's callback match?** It must be exactly `https://<hostname>/auth/callback`,
+with the same scheme and host as the configured hostname. A mismatch fails after the sign-in, when
+GitHub refuses to return to the gateway, which looks like a broken gateway rather than a typo.
+`tinyswe-remote credentials` prints the value to compare against.
 
-```sh
-tinyswe-remote credentials
-```
-
-If the connector's URL points at an old hostname, it reaches a tunnel that no longer exists and the
-edge answers `1033`. The gateway can only serve the hostname in its configuration.
-
-**3. Is the client secret current?** The secret in the client must match the one `credentials` prints.
-A re-run of `setup` on an older version generated a new secret, and the client kept the old one. The
-symptom is `/token` answering `401 invalid_client` while discovery and `/authorize` still work, which
-looks like a broken connection rather than a wrong password.
+**3. Is the signed-in account on the allowlist?** Signing in succeeds for any GitHub account; the
+refusal happens at the token check, so the client reports a connection failure rather than a
+permission error. Check the login against `tinyswe-remote credentials`.
 
 **4. Expect a re-authorization after every restart.** Access and refresh tokens live in memory, so
 restarting the gateway invalidates them by design. A client that had connected before will ask again.
@@ -489,23 +526,29 @@ curl -s -o /dev/null -D - -X POST https://<hostname>/mcp \
 ```
 
 A `401` with a `www-authenticate` header naming the protected-resource metadata proves the tunnel, the
-gateway, and the OAuth metadata are all working, and the remaining problem is client-side credentials.
+gateway, and the OAuth metadata are all working, and the remaining problem is the GitHub app's callback
+URL or the allowlist.
 
 One caveat when testing by hand: Cloudflare's bot protection answers `403 error code: 1010` to some
 non-browser user agents, including Python's `urllib`. Use `curl`, which is accepted.
 
 ## Security notes
 
-- **One client, one secret, no registration endpoint.** Nothing can self-register. The secret is
-  compared with `hmac.compare_digest`, in the form body or in a Basic header, whichever the client
-  sends.
-- **Authorization codes are single-use, expire in 5 minutes, and are bound to PKCE `S256`.** The MCP
-  SDK validates the verifier before the code is redeemed. A stolen code is useless without the secret,
-  and a stolen secret is useless without a code the holder can redeem.
-- **Redirect URIs are unrestricted by default.** This is not an open redirect in practice: an
-  intercepted code cannot be exchanged without the secret, and PKCE ties the code to the requester's
-  own verifier. Set `allowed_redirect_uris` in the configuration (re-run `setup` with a pattern such as
-  `https://gemini.google.com/*`) to pin it once you know Gemini's callback.
+- **The login allowlist is the access-control boundary.** `allowed_logins` is checked in
+  `load_access_token`, on every request. An account that is not on it completes the GitHub sign-in and
+  is then refused, so a removed login loses access on its next call rather than when its token expires.
+  An empty list is refused at configuration load, because it would admit every GitHub account.
+- **Dynamic registration is enabled, because Gemini requires it.** Any client that reaches the URL can
+  register. That is safe only because registration grants no access: the user still has to sign in to
+  GitHub, and the resulting identity still has to be on the allowlist.
+- **Authorization codes are single-use, expire in 5 minutes, and are bound to PKCE `S256`.** A stolen
+  code cannot be redeemed without the verifier that produced its challenge.
+- **The consent page is shown before the GitHub redirect.** It is FastMCP's, and it is what stops a
+  malicious client from silently obtaining a code. The signed cookie binding means only the browser
+  that approved the request can complete it.
+- **Redirect URIs are unrestricted by default.** A registered client may use its own callback, which
+  is what dynamic registration means; Gemini's callback is not knowable in advance. Set
+  `allowed_redirect_uris` in the configuration to pin it once you know it.
 - **The workspace root is chosen at launch, never stored.** Run `launch` from the project you want to
   expose, or set `TINYSWE_MCP_ROOT`. A root of `/` or your home directory is refused, as is a path
   that does not exist. The gateway also refuses to start when the private state directory would sit
@@ -534,20 +577,22 @@ All of the following ran on loopback with a real gateway process and a real back
 
 - Readiness route returns `204`; unauthenticated `POST /mcp` returns `401` with `WWW-Authenticate`
   naming the protected-resource metadata.
-- `/.well-known/oauth-authorization-server` advertises `client_secret_post` and `client_secret_basic`,
-  PKCE `S256`, and **no** `registration_endpoint`. `POST /register` returns `404`.
-- `/.well-known/oauth-protected-resource/mcp` names the gateway as its own authorization server.
-- `/authorize` returns `302` with a code and preserves `state`, with no login page.
-- `/token` rejects a wrong secret, a missing secret, and a wrong PKCE verifier; accepts the correct
-  secret in the form body and in a Basic header; refuses a replayed code. The Basic case is covered by
-  `tests/test_oauth_client_auth.py`, which exercises the real routes through ASGI, because the earlier
-  check sent `client_id` in the body as well and so never tested header-only credentials.
-- A refresh token obtained via `authorization_code` exchanges successfully.
+- `/.well-known/oauth-authorization-server` advertises `registration_endpoint`, PKCE `S256`,
+  `token_endpoint_auth_methods_supported` of `none` and `private_key_jwt`, and `scopes_supported` of
+  `user`. The registration endpoint is the field whose absence made a connection impossible.
+- `POST /register` returns `201` with a client id, which is the dynamic registration Gemini depends on.
+- `/authorize` redirects to the consent page, and approving it redirects to
+  `https://github.com/login/oauth/authorize` with the configured callback, `scope=user`, and a PKCE
+  challenge. Driven end to end against a running gateway with a stand-in GitHub app.
+- `/.well-known/oauth-protected-resource/mcp` names the MCP endpoint.
+- The allowlist is enforced in `load_access_token`: an allowed login is accepted, the comparison
+  ignores case, another account is refused, and a token with no login claim is refused. Covered by
+  `tests/test_github_oauth.py`.
+- The same test asserts that an empty allowlist is refused at construction and at configuration load,
+  and that a configuration written before GitHub OAuth is refused rather than half-read.
 - `initialize` returns a session id, `tools/list` returns `skill` and `code`, and a `code` call runs
   `id -un` and returns a framed result.
 - A bogus bearer token returns `401`.
-- With `allowed_redirect_uris` set to `https://gemini.google.com/*`, a matching callback redirects and
-  a foreign one is refused with `400 invalid_request`.
 - `setup` and `check` run end to end and write a `0600` configuration.
 - Workspace-root resolution: the caller's directory is used by default, `TINYSWE_MCP_ROOT` overrides
   it, and `/`, the home directory, a missing path, and a file are all refused with a message naming
@@ -667,3 +712,12 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   authenticator now reads the pair from the header when it is there, and the token handler fills
   `client_id` from it before validating. Also adds `check --online`, which probes the live endpoint
   layer by layer and proves the stored secret, so a connection failure names the layer that broke.
+- `v0.4.0` replaces the gateway's own authorization server with GitHub OAuth, and is the release that
+  makes Gemini work. Google's Connected Apps platform lists `registration_endpoint` as a mandatory
+  metadata field and relies on Dynamic Client Registration; the old gateway disabled it on purpose, so
+  no credentials could ever complete a connection. Registration alone would have opened the gateway to
+  anything that reached the URL, so the sign-in now comes from GitHub and `allowed_logins` decides who
+  is admitted, checked on every request. The configuration schema changed: `client_id` and
+  `client_secret` are replaced by `github_client_id`, `github_client_secret`, and `allowed_logins`, and
+  an older file is refused with "predates GitHub OAuth" rather than half-read. `setup --rotate-secret`
+  is gone, and `check --online` now proves registration and the GitHub redirect.
