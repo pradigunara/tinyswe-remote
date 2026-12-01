@@ -612,3 +612,8 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   `run("rg -g '*.ts' 'a|b' .")` and `run("find . -name '*.ts'")` failed with `BAD_ARGUMENT`, because
   the operator check ran on the raw string. It also makes `grep` about 3.4x faster. Pin `v0.3.5` or
   later.
+- `v0.3.6` pins the backend to `#v0.8.0`, where `glob` and `grep` respect `.gitignore` and take
+  `all: true` to search everything. On a real repository a `.ts` search went from 246 hits to 237 and
+  from 31ms to 24ms. Both return `ignored: true` when the rules applied, so an ignored file is never
+  silently reported as absent. **Behaviour change:** gitignored files no longer appear unless you pass
+  `all: true`. Pin `v0.3.6` or later.
