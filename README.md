@@ -627,3 +627,6 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
 - `v0.3.9` pins the backend to `#v0.8.3`, where `grep`'s `glob` takes an array with `!` negation the
   way `rg -g` does: `glob: ["*.ts", "!lib/*"]`. The last matching pattern wins and a list with no
   include means "everything except". Single-string calls are unaffected. Pin `v0.3.9` or later.
+- `v0.3.10` pins the backend to `#v0.8.4`, which fixes the activity line for `glob` and `grep`: both
+  read `undefined paths` and `undefined hits` because the summary read `.length` off a result that
+  had become an object. A capped result now reads `500+ paths`. Pin `v0.3.10` or later.
