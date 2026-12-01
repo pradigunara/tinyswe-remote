@@ -630,3 +630,6 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
 - `v0.3.10` pins the backend to `#v0.8.4`, which fixes the activity line for `glob` and `grep`: both
   read `undefined paths` and `undefined hits` because the summary read `.length` off a result that
   had become an object. A capped result now reads `500+ paths`. Pin `v0.3.10` or later.
+- `v0.3.11` pins the backend to `#v0.8.5`, where the `code` description is a TypeScript declaration
+  instead of a signature table plus prose. Every tool's shape is now stated once, including nested
+  fields, which the prose never covered. Pin `v0.3.11` or later.
