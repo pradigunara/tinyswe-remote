@@ -608,3 +608,7 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   only files directly inside `path`, so a nested tree returned nothing and read as "no matches".
   `glob` and `grep` also return `{paths, truncated}` and `{matches, truncated}` now, so a capped
   search no longer looks complete. Pin `v0.3.4` or later.
+- `v0.3.5` pins the backend to `#v0.7.4`, which lets `run` accept quoted shell operators. Until then
+  `run("rg -g '*.ts' 'a|b' .")` and `run("find . -name '*.ts'")` failed with `BAD_ARGUMENT`, because
+  the operator check ran on the raw string. It also makes `grep` about 3.4x faster. Pin `v0.3.5` or
+  later.
