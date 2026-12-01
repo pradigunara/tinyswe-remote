@@ -621,3 +621,6 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   `{file, line, text}`, and `grep` is smart-case: an all-lowercase pattern matches any case. A model
   that wrote `m.path` got `null`; a lowercase pattern saw 85 of 141 lines. **Behaviour change:** the
   match field is `.path`, and lowercase patterns match more. Pin `v0.3.7` or later.
+- `v0.3.8` pins the backend to `#v0.8.2`, where an empty `glob` result carries a `hint` when a
+  recursive pattern would have matched. `glob("*cards*")` is top level only, which is standard, but an
+  empty result read as "this file does not exist". No semantics change. Pin `v0.3.8` or later.
