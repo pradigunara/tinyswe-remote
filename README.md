@@ -512,7 +512,7 @@ All of the following ran on loopback with a real gateway process and a real back
   call with `380ms done`, the four nested tools, `readFile live.txt ×2` collapsed, and `exit 0`.
 - The `--plain` renderer, the non-TTY fallback, and `--plain` forcing were each checked directly.
 - A gateway left behind by a killed `launch` exited on its own within a second, freeing the port.
-- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.5.1`, resolved
+- The last full run used the published backend pin `github:pradigunara/tinyswe-mcp#v0.6.0`, resolved
   by `bunx` from GitHub rather than a local checkout.
 
 For the superassistant mode, on loopback with a real gateway, a real backend, and the published proxy:
@@ -570,3 +570,7 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   in `tinyswe_remote/modes.py`, and `check --superassistant` covers the mode that needs no OAuth
   configuration. The proxy spec tracks `@latest`, since it is the compatibility layer with the
   extension; `TINYSWE_PROXY_SPEC` pins it.
+- `v0.3.1` pins the backend to `#v0.6.0`, which adds the `init` tool and `AGENTS.md` discovery. That
+  matters more here than it looks: the proxy drops the MCP `instructions` field, so before `init` the
+  skill catalogue and the project's conventions were unreachable through this mode. Pin `v0.3.1` or
+  later for the superassistant mode.
