@@ -50,39 +50,47 @@ superassistant proxy tracks `@latest`; pin it with `TINYSWE_PROXY_SPEC`.
 
 ## Install
 
-Install straight from GitHub. Nothing is published to PyPI, so the git URL is the distribution
-channel:
+Install straight from GitHub, pinned to a release tag. Nothing is published to PyPI, so the git URL is
+the distribution channel:
 
 ```sh
-uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git'
+uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.0'
 ```
 
 The command installs the console script `tinyswe-remote` into an isolated environment and puts it on
 `PATH`. `uv` fetches a suitable Python if 3.13 is not already present.
 
-Pin a tag when you want a stable build. A bare URL tracks the default branch and re-resolves on the
-next install:
+**Pin the tag.** A bare URL tracks the default branch and re-resolves on the next install, so two
+machines can end up on different code with the same command. It also makes an upgrade a deliberate act
+rather than a side effect.
+
+**Changing the source does not change what is installed.** The tool is a copy, not a link to a
+checkout. After editing this repository, or after pulling a new tag, reinstall or the `tinyswe-remote`
+on `PATH` keeps running the old code. That is worth checking whenever behaviour disagrees with the
+source:
 
 ```sh
-uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.2'
+uv tool list | grep tinyswe-remote        # the version in use
+uv tool list --show-paths                 # where it lives
+```
+
+To upgrade, reinstall with `--force`, because `uv` keeps the existing version otherwise:
+
+```sh
+uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.0'
 ```
 
 SSH works the same way, for a private fork or an SSH-only setup:
 
 ```sh
-uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git'
+uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git@v0.4.0'
 ```
 
-To upgrade later, reinstall with `--force`, because `uv` keeps the existing tool version otherwise:
+From a local checkout, which is what you want while developing. This one does track your edits only if
+you reinstall after each change, for the same reason:
 
 ```sh
-uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.2.2'
-```
-
-From a local checkout, which is what you want while developing:
-
-```sh
-uv tool install .
+uv tool install --force .
 ```
 
 ## 1. Setup and check
@@ -629,8 +637,10 @@ For the superassistant mode, on loopback with a real gateway, a real backend, an
   started, an unauthenticated `POST /mcp` still returned `401` with `WWW-Authenticate`, and Ctrl+C
   returned `130`.
 
-Not exercised: a real Gemini web connection. That needs your hostname, a live tunnel, and the Gemini
-account eligibility rules (personal account, 18+, US, activity on). Try it first.
+- A real Gemini web connection over the public tunnel completed: the client registered itself through
+  `/register`, the consent page was approved, GitHub issued the sign-in, and the client reached the
+  tools. This is the check the whole GitHub migration existed for, and the previous release could not
+  pass it because its metadata had no `registration_endpoint`.
 
 ## Releases
 
