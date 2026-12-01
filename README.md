@@ -428,6 +428,31 @@ SDK ships the modern era, the pin can be dropped, but nothing breaks if it is no
 
 ## When a client cannot connect
 
+Start here:
+
+```sh
+tinyswe-remote check --online
+```
+
+It probes the live public endpoint layer by layer and names the first one that fails: the tunnel, the
+authorization metadata, the protected-resource metadata, the `/authorize` code, the token exchange
+with the secret this machine stores, and an authenticated `initialize`. Both client auth methods are
+exercised, so a mismatch between what the client sends and what the gateway accepts shows up as one
+failing line rather than a vague refusal.
+
+```
+  ok   gateway is reachable  HTTP 200
+  ok   the stored secret works with client_secret_post  HTTP 200
+  ok   and with client_secret_basic  HTTP 200
+  ok   the issued token is accepted by the MCP endpoint  HTTP 200
+```
+
+It sets a `User-Agent` because Cloudflare's bot protection answers `403 error code: 1010` to a bare
+Python client, which would be read as a gateway failure. When every line passes, the configuration and
+the gateway are correct and the remaining problem is the values pasted into the client.
+
+The checks below explain each layer if you would rather test by hand.
+
 Work through these in order. The first two account for most cases, and both are silent.
 
 **1. Is anything running?** `launch` must be up. Nothing listening means the tunnel has no origin:
@@ -514,7 +539,9 @@ All of the following ran on loopback with a real gateway process and a real back
 - `/.well-known/oauth-protected-resource/mcp` names the gateway as its own authorization server.
 - `/authorize` returns `302` with a code and preserves `state`, with no login page.
 - `/token` rejects a wrong secret, a missing secret, and a wrong PKCE verifier; accepts the correct
-  secret in the form body and in a Basic header; refuses a replayed code.
+  secret in the form body and in a Basic header; refuses a replayed code. The Basic case is covered by
+  `tests/test_oauth_client_auth.py`, which exercises the real routes through ASGI, because the earlier
+  check sent `client_id` in the body as well and so never tested header-only credentials.
 - A refresh token obtained via `authorization_code` exchanges successfully.
 - `initialize` returns a session id, `tools/list` returns `skill` and `code`, and a `code` call runs
   `id -un` and returns a framed result.
@@ -633,3 +660,10 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
 - `v0.3.11` pins the backend to `#v0.8.5`, where the `code` description is a TypeScript declaration
   instead of a signature table plus prose. Every tool's shape is now stated once, including nested
   fields, which the prose never covered. Pin `v0.3.11` or later.
+- `v0.3.12` fixes `client_secret_basic`, which the metadata advertised but which did not work unless
+  the client *also* sent `client_id` in the form body. A client authenticating the standard way, with
+  both halves of the pair in the header as RFC 6749 2.3.1 describes, was told `Missing client_id`; a
+  client that sent the field in both places worked, which is why this stayed hidden. The
+  authenticator now reads the pair from the header when it is there, and the token handler fills
+  `client_id` from it before validating. Also adds `check --online`, which probes the live endpoint
+  layer by layer and proves the stored secret, so a connection failure names the layer that broke.

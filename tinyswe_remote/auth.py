@@ -25,7 +25,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hmac
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote, urlencode
 
 from fastmcp.server.auth.auth import ClientRegistrationOptions, RevocationOptions
 from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
@@ -104,28 +104,38 @@ class EitherLocationAuthenticator(ClientAuthenticator):
     The SDK authenticator reads exactly one location, chosen by the registered
     `token_endpoint_auth_method`. Gemini's setup form does not say which it
     will use, so both are accepted and the secret is compared once.
+
+    The client id comes from whichever location supplied the secret. Requiring
+    it in the form body even when Basic carried it made `client_secret_basic`
+    unusable while the discovery document still advertised it: a client that
+    authenticated the standard way was told "Missing client_id". RFC 6749 2.3.1
+    puts both halves of the pair in the header, so the header is authoritative
+    when present, and a differing form value is an error rather than a guess.
     """
 
     async def authenticate_request(self, request: Request) -> OAuthClientInformationFull:
         form = await request.form()
         raw_client_id = form.get("client_id")
-        if not isinstance(raw_client_id, str) or not raw_client_id:
-            raise AuthenticationError("Missing client_id")
-
-        client = await self.provider.get_client(raw_client_id)
-        if client is None:
-            raise AuthenticationError("Invalid client_id")
+        form_client_id = raw_client_id if isinstance(raw_client_id, str) and raw_client_id else None
 
         presented: str | None = None
         basic = _basic_credentials(request.headers.get("Authorization", ""))
         if basic is not None:
             basic_client_id, presented = basic
-            if basic_client_id != raw_client_id:
+            if form_client_id is not None and form_client_id != basic_client_id:
                 raise AuthenticationError("Client ID mismatch in Basic auth")
+            client_id = basic_client_id
         else:
+            if form_client_id is None:
+                raise AuthenticationError("Missing client_id")
+            client_id = form_client_id
             raw_secret = form.get("client_secret")
             if isinstance(raw_secret, str):
                 presented = raw_secret
+
+        client = await self.provider.get_client(client_id)
+        if client is None:
+            raise AuthenticationError("Invalid client_id")
 
         if not client.client_secret:
             raise AuthenticationError("Client is not registered with a secret")
@@ -136,6 +146,53 @@ class EitherLocationAuthenticator(ClientAuthenticator):
         ):
             raise AuthenticationError("Invalid client_secret")
         return client
+
+async def _with_basic_client_id(request: Request) -> Request:
+    """Rewrite a form-encoded `/token` body so the SDK handler sees `client_id`.
+
+    The SDK builds its request model from the form alone, so a client that
+    authenticates with a Basic header has no `client_id` for the model and the
+    request fails validation before the authorization code is ever looked up.
+    That made the `client_secret_basic` method unusable even though the metadata
+    advertises it, and even after `EitherLocationAuthenticator` learned to read
+    the pair from the header.
+
+    Filling the field here adds no trust: the authenticator has already compared
+    the secret by the time this runs, and the value comes from the same header.
+    A body that already names a client is left untouched, so a mismatch is still
+    caught as `Client ID mismatch` rather than silently overwritten.
+    """
+    basic = _basic_credentials(request.headers.get("Authorization", ""))
+    if basic is None:
+        return request
+    basic_client_id, _ = basic
+
+    content_type = request.headers.get("content-type", "")
+    if "application/x-www-form-urlencoded" not in content_type:
+        return request
+
+    body = await request.body()
+    fields = parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
+    if any(name == "client_id" and value for name, value in fields):
+        return request
+
+    fields.append(("client_id", basic_client_id))
+    encoded = urlencode(fields).encode()
+
+    headers = [
+        (name, value)
+        for name, value in request.scope["headers"]
+        if name.lower() != b"content-length"
+    ]
+    headers.append((b"content-length", str(len(encoded)).encode()))
+    scope = dict(request.scope)
+    scope["headers"] = headers
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": encoded, "more_body": False}
+
+    return Request(scope, receive)
+
 
 class SharedSecretOAuthProvider(InMemoryOAuthProvider):
     """An authorization server for one pre-registered confidential client."""
@@ -177,6 +234,13 @@ class SharedSecretOAuthProvider(InMemoryOAuthProvider):
             provider=self,
             client_authenticator=EitherLocationAuthenticator(self),
         )
+
+        async def handle_token(request: Request):
+            # The SDK handler validates `client_id` from the form before it looks
+            # at anything else, so a Basic-auth client needs the field filled in
+            # first. See `_with_basic_client_id`.
+            return await handler.handle(await _with_basic_client_id(request))
+
         replaced: list[Route] = []
         for route in routes:
             if (
@@ -188,7 +252,7 @@ class SharedSecretOAuthProvider(InMemoryOAuthProvider):
                 replaced.append(
                     Route(
                         path="/token",
-                        endpoint=cors_middleware(handler.handle, ["POST", "OPTIONS"]),
+                        endpoint=cors_middleware(handle_token, ["POST", "OPTIONS"]),
                         methods=["POST", "OPTIONS"],
                     )
                 )

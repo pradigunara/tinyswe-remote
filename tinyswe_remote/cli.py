@@ -206,7 +206,189 @@ def _check_tools(*, require_ctun: bool) -> Path | None:
     return _ctun_path() if require_ctun else None
 
 
-def check(superassistant: bool = False) -> int:
+def _online_check(config: GatewayConfig) -> int:
+    """Probe the live public endpoint, layer by layer.
+
+    `check` alone makes no network request, so it cannot tell "the configuration
+    is right" from "the client can actually connect". This walks the same path a
+    remote client walks and names the first layer that fails: the tunnel, the
+    metadata, the token endpoint, or the secret.
+
+    The secret is proven rather than assumed. A full authorize and token
+    exchange with the stored secret is the only way to tell a correct
+    configuration from a client that was pasted a secret from an earlier
+    `setup`, which is the failure that looks most like a broken connection.
+
+    A User-Agent is set explicitly because Cloudflare's bot protection answers
+    `403 error code: 1010` to a bare Python client, which would be read as a
+    gateway failure.
+    """
+    import base64
+    import hashlib
+    import json
+    import secrets as random_secrets
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    base = config.public_base_url
+    agent = "tinyswe-remote/0.3.12"
+    failures: list[str] = []
+
+    def call(
+        url: str,
+        *,
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, str, dict[str, str]]:
+        request = urllib.request.Request(url, data=data, headers={"User-Agent": agent, **(headers or {})})
+        try:
+            with opener.open(request, timeout=20) as response:
+                return response.status, response.read().decode("utf-8", "replace"), dict(response.headers)
+        except urllib.error.HTTPError as error:
+            return error.code, error.read().decode("utf-8", "replace"), dict(error.headers)
+
+    # `/authorize` answers with a 302 to the client's callback, which is where the
+    # code lives. Following it would fetch the client's page instead and lose the
+    # header, so redirects are surfaced as errors and read like any other status.
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def report(label: str, ok: bool, detail: str) -> None:
+        print(f"  {'ok  ' if ok else 'FAIL'} {label}" + (f"  {detail}" if detail else ""))
+        if not ok:
+            failures.append(label)
+
+    print(f"Probing {base} ...")
+
+    status, body, _ = call(f"{base}/.well-known/oauth-authorization-server")
+    if status != 200:
+        report(
+            "gateway is reachable",
+            False,
+            f"HTTP {status}. Is `launch` running? A 530 or 1033 here means the tunnel is not connected.",
+        )
+        print("\nThe gateway is not reachable, so nothing else can be checked.")
+        return 1
+    report("gateway is reachable", True, f"HTTP {status}")
+
+    try:
+        metadata = json.loads(body)
+    except ValueError:
+        report("authorization metadata is JSON", False, body[:120])
+        return 1
+    issuer = str(metadata.get("issuer", "")).rstrip("/")
+    report(
+        "issuer matches the configured hostname",
+        issuer == base.rstrip("/"),
+        f"{issuer!r} (expected {base.rstrip('/')!r})",
+    )
+    report(
+        "dynamic registration is off, so the client asks for credentials",
+        "registration_endpoint" not in metadata,
+        "" if "registration_endpoint" not in metadata else "a registration endpoint is advertised",
+    )
+    methods = metadata.get("token_endpoint_auth_methods_supported") or []
+    report("token endpoint advertises the client secret methods", bool(methods), ", ".join(map(str, methods)))
+
+    status, body, _ = call(f"{base}/.well-known/oauth-protected-resource/mcp")
+    report("protected-resource metadata is served", status == 200, f"HTTP {status}")
+    if status == 200:
+        try:
+            resource = str(json.loads(body).get("resource", "")).rstrip("/")
+        except ValueError:
+            resource = ""
+        report("it names the MCP endpoint", resource == config.mcp_url.rstrip("/"), f"{resource!r}")
+
+    status, _, headers = call(
+        f"{base}/mcp",
+        data=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+    )
+    challenge = {name.lower(): value for name, value in headers.items()}.get("www-authenticate", "")
+    report("an unauthenticated MCP call is refused", status == 401, f"HTTP {status}")
+    report("it points at the protected-resource metadata", "resource_metadata=" in challenge, challenge[:90])
+
+    # The full exchange, with the secret this machine stores. If this passes, the
+    # configuration is correct and the remaining problem is on the client side.
+    verifier = random_secrets.token_urlsafe(48)
+    challenge_value = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    redirect = "https://gemini.google.com/oauth"
+
+    def issue_code() -> str:
+        query = urllib.parse.urlencode(
+            {
+                "response_type": "code",
+                "client_id": config.client_id,
+                "redirect_uri": redirect,
+                "state": random_secrets.token_urlsafe(8),
+                "code_challenge": challenge_value,
+                "code_challenge_method": "S256",
+            }
+        )
+        status, _, headers = call(f"{base}/authorize?{query}")
+        location = {name.lower(): value for name, value in headers.items()}.get("location", "")
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(location).query).get("code", [""])[0]
+        report("a code is issued without a sign-in page", bool(code), f"HTTP {status}")
+        return code
+
+    def exchange(headers: dict[str, str], extra: dict[str, str]) -> tuple[int, str]:
+        # A fresh code each time: codes are single-use, so a second exchange with
+        # the same one fails as `invalid_grant` and would look like a secret bug.
+        fields = {
+            "grant_type": "authorization_code",
+            "code": issue_code(),
+            "redirect_uri": redirect,
+            "code_verifier": verifier,
+            **extra,
+        }
+        return call(
+            f"{base}/token",
+            data=urllib.parse.urlencode(fields).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded", **headers},
+        )[:2]
+
+    basic = base64.b64encode(f"{config.client_id}:{config.client_secret}".encode()).decode()
+    form_status, form_body = exchange({}, {"client_id": config.client_id, "client_secret": config.client_secret})
+    report("the stored secret works with client_secret_post", form_status == 200, f"HTTP {form_status} {form_body[:100]}")
+    basic_status, basic_body = exchange({"Authorization": f"Basic {basic}"}, {})
+    report("and with client_secret_basic", basic_status == 200, f"HTTP {basic_status} {basic_body[:100]}")
+
+    token = ""
+    for candidate in (form_body, basic_body):
+        try:
+            token = json.loads(candidate).get("access_token", "")
+        except ValueError:
+            continue
+        if token:
+            break
+    if token:
+        status, _, _ = call(
+            f"{base}/mcp",
+            data=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}',
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        report("the issued token is accepted by the MCP endpoint", status == 200, f"HTTP {status}")
+
+    if failures:
+        print("\nFailed layers: " + ", ".join(failures))
+        print("A failure above the token endpoint is the gateway; at the token endpoint it is the")
+        print("stored secret or the client's auth method; below it, the client is sending something")
+        print("different from `tinyswe-remote credentials`.")
+        return 1
+    print("\nEvery layer works. If a client still cannot connect, it is sending a different")
+    print("client ID or secret than `tinyswe-remote credentials` prints.")
+    return 0
+
+
+def check(superassistant: bool = False, online: bool = False) -> int:
     root, source = resolve_workspace_root()
     if superassistant:
         # No OAuth state is involved, so there is nothing to read and no ctun.
@@ -239,7 +421,11 @@ def check(superassistant: bool = False) -> int:
     print(f"Backend: {backend_spec()}")
     print(f"Protected MCP URL: {config.mcp_url}")
     print(f"Tunnel wrapper: {ctun}")
+    if online:
+        print()
+        return _online_check(config)
     print("Run tinyswe-remote launch to start the gateway and invoke ctun.")
+    print("Add --online to also probe the public endpoint and prove the stored secret works.")
     return 0
 
 
@@ -513,13 +699,19 @@ def _build_parser():
         action="store_true",
         help="replace the client secret; any configured client must be updated",
     )
-    commands.add_parser(
+    check_parser = commands.add_parser(
         "check",
         help="validate configuration and local prerequisites without launching a tunnel",
-    ).add_argument(
+    )
+    check_parser.add_argument(
         "--superassistant",
         action="store_true",
         help="check the local proxy mode instead, which needs no OAuth configuration",
+    )
+    check_parser.add_argument(
+        "--online",
+        action="store_true",
+        help="also probe the public endpoint and prove the stored client secret works",
     )
     commands.add_parser(
         "credentials",
@@ -571,7 +763,7 @@ def main() -> int:
         if args.command == "setup":
             return setup(rotate_secret=args.rotate_secret)
         if args.command == "check":
-            return check(superassistant=args.superassistant)
+            return check(superassistant=args.superassistant, online=args.online)
         if args.command == "credentials":
             return credentials()
         if args.command == "launch":
