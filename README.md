@@ -617,3 +617,7 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   from 31ms to 24ms. Both return `ignored: true` when the rules applied, so an ignored file is never
   silently reported as absent. **Behaviour change:** gitignored files no longer appear unless you pass
   `all: true`. Pin `v0.3.6` or later.
+- `v0.3.7` pins the backend to `#v0.8.1`, where a `grep` match is `{path, line, text}` instead of
+  `{file, line, text}`, and `grep` is smart-case: an all-lowercase pattern matches any case. A model
+  that wrote `m.path` got `null`; a lowercase pattern saw 85 of 141 lines. **Behaviour change:** the
+  match field is `.path`, and lowercase patterns match more. Pin `v0.3.7` or later.
