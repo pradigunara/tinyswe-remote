@@ -314,10 +314,17 @@ def _start_gateway(
     working_directory: Path,
     *,
     authenticate: bool,
+    rtk: bool = False,
 ) -> subprocess.Popen[bytes]:
     env = os.environ.copy()
     env["FASTMCP_HOME"] = str(state_home / "fastmcp")
     env["PYTHONUNBUFFERED"] = "1"
+    # `--rtk` is the whole preference; nothing is stored. The backend already
+    # treats TINYSWE_MCP_RTK as opt-in and only wraps commands it has a filter
+    # for, so passing it here is the complete change. An explicit export still
+    # works and is not overridden: `--rtk` only ever turns the feature on.
+    if rtk:
+        env["TINYSWE_MCP_RTK"] = "1"
     command = [
         sys.executable,
         "-P",
@@ -358,6 +365,7 @@ def launch(
     proxy_port: int = DEFAULT_PROXY_PORT,
     proxy_host: str = DEFAULT_PROXY_HOST,
     proxy_config: Path | None = None,
+    rtk: bool = False,
 ) -> int:
     """Run the gateway, then put the chosen front-end in front of it.
 
@@ -433,11 +441,29 @@ def launch(
             event_log,
             working_directory,
             authenticate=front.requires_authentication,
+            rtk=rtk,
         )
         print(f"Workspace root: {root} (from {root_source}).", flush=True)
         print(f"Gateway is listening on http://{LOOPBACK_HOST}:{port}/mcp.", flush=True)
         for line in front.banner(gateway):
             print(line, flush=True)
+        if rtk:
+            # Say which way it went, because the flag asks for filtering and the
+            # backend silently does nothing when rtk is not installed. A launch
+            # that looks enabled but is not would be the confusing outcome.
+            found = shutil.which("rtk")
+            if found:
+                print(
+                    f"Command output filtering: rtk at {found} "
+                    "(run(cmd, {raw: true}) bypasses it).",
+                    flush=True,
+                )
+            else:
+                print(
+                    "Command output filtering: --rtk was given but rtk is not on PATH; "
+                    "output is unfiltered.",
+                    flush=True,
+                )
         front.start(gateway, os.environ.copy(), working_directory)
         front.wait_ready()
         front.set_gateway_state("up")
@@ -531,6 +557,11 @@ def _build_parser():
         default=None,
         help="existing superassistant config to import; other servers are kept",
     )
+    launch_parser.add_argument(
+        "--rtk",
+        action="store_true",
+        help="let the backend filter command output through rtk, when it is installed",
+    )
     return parser
 
 
@@ -551,6 +582,7 @@ def main() -> int:
                 proxy_port=args.proxy_port,
                 proxy_host=args.proxy_host,
                 proxy_config=args.proxy_config,
+                rtk=args.rtk,
             )
         raise AssertionError("unreachable command")
     except (EOFError, KeyboardInterrupt):

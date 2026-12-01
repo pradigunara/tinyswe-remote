@@ -288,6 +288,7 @@ inspected after the fact.
 | `--proxy-port` | `3006` | SSE port the extension connects to |
 | `--proxy-host` | `localhost` | bind address; loopback only, see below |
 | `--proxy-config` | none | existing proxy config to import |
+| `--rtk` | off | filter command output through `rtk` when it is installed |
 | `--port` | `8766` | the gateway's own loopback port |
 | `--plain` | off | append activity lines instead of drawing the live view |
 
@@ -295,6 +296,26 @@ inspected after the fact.
 because a browser extension cannot send a client secret, so a wider bind would publish a shell. A
 Windows Chrome reaches WSL2's loopback through the default localhost forwarding, so loopback is also
 enough there.
+
+### Filtering output through rtk
+
+`--rtk` sets `TINYSWE_MCP_RTK=1` for the backend, which then routes `run` through
+[rtk](https://github.com/rtk-ai/rtk) for the commands it has a filter for. It is off unless you ask,
+in both modes, and the flag is the whole preference: nothing is written to the state directory. Pass
+it on each launch, or export `TINYSWE_MCP_RTK=1` once in your shell.
+
+The launch prints which way it went, because a `--rtk` with no `rtk` on `PATH` would otherwise look
+enabled and quietly filter nothing:
+
+```text
+Command output filtering: rtk at /home/you/.local/bin/rtk (run(cmd, {raw: true}) bypasses it).
+```
+
+The saving is narrow. Measured on a real repository, `git status` went from 509 to 131 bytes and
+`git log -n 20` from 3,462 to 1,448, while `grep` and `bun run test` were unchanged. A wrapped result
+does not say whether it was reduced, so `run(cmd, {raw: true})` is how you get the output verbatim.
+`rtk` itself is refused as a command, since it would put the real program past the backend's
+validation.
 
 ### The live view in this mode
 
@@ -574,3 +595,8 @@ account eligibility rules (personal account, 18+, US, activity on). Try it first
   matters more here than it looks: the proxy drops the MCP `instructions` field, so before `init` the
   skill catalogue and the project's conventions were unreachable through this mode. Pin `v0.3.1` or
   later for the superassistant mode.
+- `v0.3.2` pins the backend to `#v0.7.1`, which refuses command wrappers as a class. `rtk`, `nohup`,
+  `timeout`, and similar take a program as an argument, so `rtk bash -c '...'` ran a shell while
+  `bash -c '...'` was refused. Since `run` is reachable from any client this mode exposes, pin
+  `v0.3.2` or later. It also adds `launch --rtk`, which filters command output through rtk when it is
+  installed; it is off unless you pass the flag.
