@@ -54,7 +54,7 @@ Install straight from GitHub, pinned to a release tag. Nothing is published to P
 the distribution channel:
 
 ```sh
-uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.0'
+uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.1'
 ```
 
 The command installs the console script `tinyswe-remote` into an isolated environment and puts it on
@@ -77,13 +77,13 @@ uv tool list --show-paths                 # where it lives
 To upgrade, reinstall with `--force`, because `uv` keeps the existing version otherwise:
 
 ```sh
-uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.0'
+uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.1'
 ```
 
 SSH works the same way, for a private fork or an SSH-only setup:
 
 ```sh
-uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git@v0.4.0'
+uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git@v0.4.1'
 ```
 
 From a local checkout, which is what you want while developing. This one does track your edits only if
@@ -381,6 +381,11 @@ limit is compiled into the extension bundle and is patched separately; see the `
 
 The backend gets `TINYSWE_MCP_TIMEOUT=600` and `TINYSWE_MCP_MAX_TIMEOUT=900` in this mode too, because
 `launch` sets them for both front-ends.
+
+Since the extension's limit cannot be raised from here, the backend also offers a way around it:
+`run(cmd, {background: true})` starts a command in its own session and returns a handle at once, and
+`job(id, {wait})` finishes it in a later call. The job outlives the call and the backend process, so a
+build that takes minutes costs a few polls instead of a dead call and a request for you to check back.
 
 ## 4. Configure Gemini web
 
@@ -731,3 +736,8 @@ For the superassistant mode, on loopback with a real gateway, a real backend, an
   `client_secret` are replaced by `github_client_id`, `github_client_secret`, and `allowed_logins`, and
   an older file is refused with "predates GitHub OAuth" rather than half-read. `setup --rotate-secret`
   is gone, and `check --online` now proves registration and the GitHub redirect.
+- `v0.4.1` pins the backend to `#v0.9.0`, which adds background jobs. A remote client caps a tool call
+  below what a build needs (the extension bridge stops at 30s), so a long command now starts with
+  `run(cmd, {background: true})` and is finished with `job(id, {wait})` in a later call, instead of the
+  model asking you to come back and say "check". The job's state is on disk, so it outlives both the
+  call and the backend process. Pin `v0.4.1` or later.

@@ -284,7 +284,7 @@ def _online_check(config: GatewayConfig) -> int:
     from .gateway import _public_base_url
 
     base = _public_base_url(config)
-    agent = "tinyswe-remote/0.4.0"
+    agent = "tinyswe-remote/0.4.1"
     failures: list[str] = []
 
     # `/authorize` answers with a 302, which is where the interesting location
