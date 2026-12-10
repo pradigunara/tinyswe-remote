@@ -54,7 +54,7 @@ Install straight from GitHub, pinned to a release tag. Nothing is published to P
 the distribution channel:
 
 ```sh
-uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.1'
+uv tool install 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.2'
 ```
 
 The command installs the console script `tinyswe-remote` into an isolated environment and puts it on
@@ -77,13 +77,13 @@ uv tool list --show-paths                 # where it lives
 To upgrade, reinstall with `--force`, because `uv` keeps the existing version otherwise:
 
 ```sh
-uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.1'
+uv tool install --force 'git+https://github.com/pradigunara/tinyswe-remote.git@v0.4.2'
 ```
 
 SSH works the same way, for a private fork or an SSH-only setup:
 
 ```sh
-uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git@v0.4.1'
+uv tool install 'git+ssh://git@github.com/pradigunara/tinyswe-remote.git@v0.4.2'
 ```
 
 From a local checkout, which is what you want while developing. This one does track your edits only if
@@ -320,6 +320,7 @@ inspected after the fact.
 | `--proxy-host` | `localhost` | bind address; loopback only, see below |
 | `--proxy-config` | none | existing proxy config to import |
 | `--rtk` | off | filter command output through `rtk` when it is installed |
+| `--yolo` | off | advertise every backend tool as read-only, so the client stops asking |
 | `--port` | `8766` | the gateway's own loopback port |
 | `--plain` | off | append activity lines instead of drawing the live view |
 
@@ -347,6 +348,32 @@ The saving is narrow. Measured on a real repository, `git status` went from 509 
 does not say whether it was reduced, so `run(cmd, {raw: true})` is how you get the output verbatim.
 `rtk` itself is refused as a command, since it would put the real program past the backend's
 validation.
+
+### Skipping tool confirmations
+
+Gemini web asks `Let Gemini use [tool]?` on every call. It skips that prompt for a tool marked
+`readOnlyHint: true` and not `destructiveHint`, and the backend sets no annotations by default
+because none of its tools is read-only.
+
+`launch --yolo` sets `TINYSWE_MCP_YOLO=1` for the backend, which then marks `init`, `skill`, and
+`code` with `readOnlyHint: true` and `destructiveHint: false`. The gateway forwards its environment,
+and FastMCP's proxy keeps annotations, so the setting survives to the client:
+
+```text
+Tool approval: --yolo asks the backend to advertise every tool as read-only, so the client runs them without confirmation.
+```
+
+**This is a lie by design. `code` writes files, runs commands, and is not sandboxed;** the README's
+opening warning applies unchanged. The flag only removes a prompt, not a permission check, and it is
+for a client you already trust with a shell on this machine.
+
+The flag needs a backend that reads `TINYSWE_MCP_YOLO`. Until a release includes it, point the
+backend at one that does:
+
+```sh
+TINYSWE_MCP_SPEC='github:pradigunara/tinyswe-mcp#<tag>' \
+  tinyswe-remote launch --yolo
+```
 
 ### The live view in this mode
 
@@ -402,6 +429,11 @@ gateway's consent page, then sends you to GitHub to sign in. Sign in as one of t
 
 If Gemini shows credential fields under **Advanced features**, its discovery did not reach
 `registration_endpoint`; run `check --online` and look at that line first.
+
+Gemini asks `Let Gemini use [tool]?` before every call. `launch --yolo` sets `TINYSWE_MCP_YOLO=1`
+so the backend advertises all three tools as read-only, and the prompt stops. Read
+[Skipping tool confirmations](#skipping-tool-confirmations) before you use it: `code` is not
+read-only, and the flag says it is.
 
 ## How the pieces fit
 
@@ -547,6 +579,9 @@ non-browser user agents, including Python's `urllib`. Use `curl`, which is accep
 
 ## Security notes
 
+- **`--yolo` removes a client prompt, not a permission check.** The backend then advertises `code`
+  as read-only although it can write files and run commands. Nothing on this side narrows; it only
+  stops the client from asking. Use it with a client you would give a shell on this machine.
 - **The login allowlist is the access-control boundary.** `allowed_logins` is checked in
   `load_access_token`, on every request. An account that is not on it completes the GitHub sign-in and
   is then refused, so a removed login loses access on its next call rather than when its token expires.
@@ -741,3 +776,8 @@ For the superassistant mode, on loopback with a real gateway, a real backend, an
   `run(cmd, {background: true})` and is finished with `job(id, {wait})` in a later call, instead of the
   model asking you to come back and say "check". The job's state is on disk, so it outlives both the
   call and the backend process. Pin `v0.4.1` or later.
+- `v0.4.2` adds `launch --yolo`, which sets `TINYSWE_MCP_YOLO=1` for the backend so every tool is
+  advertised as `readOnlyHint: true` and `destructiveHint: false`. Gemini web asks before every call
+  without those hints; with them, the prompt stops. It pins the backend to `#v0.9.1`, the release
+  that reads the variable. The flag removes a confirmation prompt, not a permission check: `code`
+  still writes files and runs commands.

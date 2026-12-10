@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tinyswe-remote"
-version = "0.4.1"
+version = "0.4.2"
 description = "A private gateway for a local tinyswe-mcp server, over OAuth or the SuperAssistant proxy"
 requires-python = ">=3.13,<3.14"
 dependencies = [
